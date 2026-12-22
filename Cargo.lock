@@ -214,7 +214,7 @@ checksum = "72b3254f16251a8381aa12e40e3c4d2f0199f8c6508fbecb9d91f575e0fbb8c6"
 [[package]]
 name = "biformis"
 version = "0.1.0"
-source = "git+https://github.com/Supchik22/memrium-core#b20fac272bf6c28bee5b0610fc9eb5ccdbcac3fa"
+source = "git+https://github.com/Supchik22/memrium-core#bf93db158c5cbf82fdade1cb63d97422bdfc5a01"
 dependencies = [
  "biformis-macros",
  "bytemuck",
@@ -225,7 +225,7 @@ dependencies = [
 [[package]]
 name = "biformis-macros"
 version = "0.1.0"
-source = "git+https://github.com/Supchik22/memrium-core#b20fac272bf6c28bee5b0610fc9eb5ccdbcac3fa"
+source = "git+https://github.com/Supchik22/memrium-core#bf93db158c5cbf82fdade1cb63d97422bdfc5a01"
 dependencies = [
  "naga",
  "proc-macro2",
@@ -422,7 +422,7 @@ checksum = "f079e83a288787bcd14a6aea84cee5c87a67c5a3e660c30f557a3d24761b3527"
 [[package]]
 name = "chebrium"
 version = "0.1.0"
-source = "git+https://github.com/Supchik22/chebrium#0de9ff66e3ee4bc535d286a8af256f429026f3b1"
+source = "git+https://github.com/Supchik22/chebrium#1129fb6f46b4ccf6cc39a8bd49b9007475598935"
 dependencies = [
  "bytemuck",
  "libc",
@@ -1478,7 +1478,7 @@ dependencies = [
 [[package]]
 name = "memrium-core"
 version = "0.1.0"
-source = "git+https://github.com/Supchik22/memrium-core#b20fac272bf6c28bee5b0610fc9eb5ccdbcac3fa"
+source = "git+https://github.com/Supchik22/memrium-core#bf93db158c5cbf82fdade1cb63d97422bdfc5a01"
 dependencies = [
  "biformis",
  "bytemuck",
@@ -1506,21 +1506,9 @@ dependencies = [
 ]
 
 [[package]]
-name = "memrium-icons"
-version = "0.1.0"
-dependencies = [
- "chebrium",
- "image",
- "memrium-core",
- "resvg",
- "serde",
- "serde_json",
-]
-
-[[package]]
 name = "memrium-markdown"
 version = "0.1.0"
-source = "git+https://github.com/Supchik22/chebrium#0de9ff66e3ee4bc535d286a8af256f429026f3b1"
+source = "git+https://github.com/Supchik22/chebrium#1129fb6f46b4ccf6cc39a8bd49b9007475598935"
 
 [[package]]
 name = "metal"
@@ -2288,6 +2276,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "sommerso"
+version = "0.1.0"
+dependencies = [
+ "chebrium",
+ "image",
+ "memrium-core",
+ "resvg",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "spirv"
 version = "0.3.0+sdk-1.3.268.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2707,7 +2707,7 @@ dependencies = [
 [[package]]
 name = "vello_api"
 version = "0.0.7"
-source = "git+https://github.com/Supchik22/memrium#59fe891a5ebe04e2cd1aba89b1979aa8b36d7308"
+source = "git+https://github.com/Supchik22/memrium#a1eb78878770d5f11c5c5f1f26ecdbca3bd88121"
 dependencies = [
  "bytemuck",
  "peniko",
@@ -2716,7 +2716,7 @@ dependencies = [
 [[package]]
 name = "vello_common"
 version = "0.0.7"
-source = "git+https://github.com/Supchik22/memrium#59fe891a5ebe04e2cd1aba89b1979aa8b36d7308"
+source = "git+https://github.com/Supchik22/memrium#a1eb78878770d5f11c5c5f1f26ecdbca3bd88121"
 dependencies = [
  "bytemuck",
  "fearless_simd",
@@ -2733,7 +2733,7 @@ dependencies = [
 [[package]]
 name = "vello_cpu"
 version = "0.0.7"
-source = "git+https://github.com/Supchik22/memrium#59fe891a5ebe04e2cd1aba89b1979aa8b36d7308"
+source = "git+https://github.com/Supchik22/memrium#a1eb78878770d5f11c5c5f1f26ecdbca3bd88121"
 dependencies = [
  "bytemuck",
  "hashbrown 0.16.1",
