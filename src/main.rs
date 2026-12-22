@@ -83,6 +83,8 @@ enum PickTarget {
     GradBlob(usize),
     IconTint,
     SolidColour,
+    /// the colour of object `i` held in the picked 3D object
+    HeldColour(usize),
     Vec(vector::Target),
 }
 
@@ -130,12 +132,45 @@ struct Job {
 }
 
 enum Done {
-    One { version: u64, look: Appearance, img: image::RgbaImage, small: Vec<(u32, image::RgbaImage)> },
+    One { version: u64, look: Appearance, img: image::RgbaImage, big: Arc<Pic>, small: Vec<(u32, image::RgbaImage)> },
     Grid { version: u64, imgs: Vec<(GridLook, image::RgbaImage)> },
+}
+
+/// A drawn icon as the canvas takes it (made where the icon is drawn: it takes a millisecond or two).
+fn pic_of(img: &image::RgbaImage) -> Arc<Pic> {
+    Arc::new(Pic::from_rgba(img.width(), img.height(), img.as_raw()))
 }
 
 /// the sizes of the small copies under the icon on the stage, in logical pixels
 const SMALL: [u32; 7] = [128, 96, 64, 48, 32, 24, 16];
+
+/// How the next pictures of an object being turned are drawn on the card (rays a side of a pixel, part of the full size),
+/// when the last ones took `ms` and are to take `aim`; `full`: the most rays, `grows`: how much longer a step more takes.
+/// A ray a pixel first, and the size gives way: a picture a little smaller, stretched, is sharper than one whose rays stand
+/// for blocks of pixels. The size stays while the time is near the aim (what lies under the object is kept from picture to
+/// picture, but only at the same size).
+fn next_rough(ms: f32, aim: f32, samples: u32, scale: f32, full: u32, grows: f32) -> (u32, f32) {
+    const LEAST: f32 = 0.6;
+    // (the time goes with the pixels, the square of the side; in steps of a sixteenth)
+    let fit = |to: f32| ((scale * (to / ms.max(1.0)).sqrt() * 16.0).floor() / 16.0).clamp(LEAST, 1.0);
+    if ms > aim * 1.15 {
+        if samples > 1 {
+            (samples - 1, scale)
+        } else if scale > LEAST {
+            (samples, fit(aim).min(scale - 1.0 / 16.0).max(LEAST))
+        } else {
+            (0, scale)
+        }
+    } else if samples == 0 {
+        (if ms * grows < aim { 1 } else { 0 }, scale)
+    } else if scale < 1.0 {
+        (samples, if ms < aim * 0.8 { fit(aim * 0.95).max(scale) } else { scale })
+    } else if samples < full && ms * grows < aim * 0.95 {
+        (samples + 1, scale)
+    } else {
+        (samples, scale)
+    }
+}
 
 /// The small copies, each drawn at its own size on the screen's pixels (not shrunk from a bigger picture, which blurs them).
 fn small_copies(r: &mut Renderer, doc: &IconDoc, look: Appearance, px: f32) -> Vec<(u32, image::RgbaImage)> {
@@ -171,7 +206,7 @@ struct Shown {
 
 enum Msg {
     Progress(usize, usize),
-    Done(Result<usize, String>),
+    Done(Result<iconrender::Built, String>),
 }
 
 struct Build {
@@ -186,6 +221,33 @@ fn front_to_back(nodes: &[icondoc::Node], out: &mut Vec<u32>) {
     for n in nodes.iter().rev() {
         out.push(n.id);
         front_to_back(n.children(), out);
+    }
+}
+
+/// The spray of water: how wide it is (a part of the icon), how large its drops are and how many a second. `on` while it
+/// is in hand.
+#[derive(Clone, Copy)]
+struct Spray {
+    on: bool,
+    wide: f32,
+    size: f32,
+    flow: f32,
+    seed: u32,
+    /// drops due that are not whole yet, and where the pointer was a frame ago
+    due: f32,
+    last: Option<[f32; 2]>,
+}
+
+impl Default for Spray {
+    fn default() -> Spray {
+        Spray { on: false, wide: 0.16, size: 0.45, flow: 0.4, seed: 0x9e37_79b9, due: 0.0, last: None }
+    }
+}
+
+impl Spray {
+    fn next(&mut self) -> f32 {
+        self.seed = self.seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (self.seed >> 8) as f32 / (1 << 24) as f32
     }
 }
 
@@ -217,6 +279,10 @@ struct Row {
     group: bool,
     open: bool,
     shown: bool,
+    /// a 3D object that holds others: it folds as a group does
+    holds: bool,
+    /// a row of an object held in the 3D object of layer `id`: which one
+    inner: Option<usize>,
 }
 
 struct Composer {
@@ -256,6 +322,8 @@ struct Composer {
     pending: Option<IconDoc>,
     /// a 3D object is being turned or changed by a drag: it is drawn roughly until the pointer is up
     drafting: bool,
+    /// an object held in a 3D object is picked (the layer, which one): its own settings are shown, not the layer's
+    inner: Option<(u32, usize)>,
     /// a model being read from a file the user chose
     model_rx: Option<Receiver<Result<(String, Solid), String>>>,
     /// draws on this thread: layer pictures for the list, hit tests, outlines
@@ -314,6 +382,8 @@ struct Composer {
     live: bool,
     live_busy: Arc<AtomicBool>,
     live_pending: bool,
+    /// the icon was saved: written into the theme once nothing has changed for a moment
+    live_due: Option<std::time::Instant>,
     /// a change of the glass (it concerns every icon) is written into the theme by itself too
     live_glass: bool,
     live_all_due: Option<std::time::Instant>,
@@ -323,9 +393,13 @@ struct Composer {
     /// physical pixels per logical pixel of the screen
     px_scale: f32,
     cdrag: Option<CanvasDrag>,
+    spray: Spray,
     /// the box round the selection on the icon, relative to the icon's top left
     sel_box: Option<[f32; 4]>,
     save_due: bool,
+    /// `MEMRIUM_ICONS_SPIN` (see `spin`): since when, the frames and the pictures of the icon in them
+    spinning: Option<(std::time::Instant, u32, u32)>,
+    spun: u64,
     /// the vector editor: its tool is on the stage's toolbox, and it edits the SVG of one layer
     vec: vector::Editor,
     vec_layer: Option<u32>,
@@ -539,17 +613,67 @@ fn solid_rows(ui: &mut Ui<'_>, f: &mut Form, x: f32, s: &mut Solid) -> Option<f3
         }
         f.skip(40.0);
     }
-    if s.material == Material::Glass {
+    if matches!(s.material, Material::Glass | Material::Crystal) {
         f.slider(ui, "Refraction", &mut s.ior, 1.0, 2.4, "");
         percent(ui, f, "Rainbow", &mut s.dispersion);
     }
-    if matches!(s.material, Material::Glass | Material::Jelly) {
+    if s.material.clear() {
         percent(ui, f, "Colour depth", &mut s.density);
+    }
+    if s.material == Material::Crystal {
+        percent(ui, f, "Cloudiness", &mut s.haze);
     }
     percent(ui, f, "Roughness", &mut s.rough);
     f.slider(ui, "Light", &mut s.light, 0.0, 360.0, "°");
     percent(ui, f, "Coloured edge", &mut s.fringe);
     f.skip(8.0);
+    open
+}
+
+/// The rows of an object held in a 3D object: what it is made of, where it is in the glass and how big. It turns with the
+/// glass, so it has no turn of its own. `gone` is set when it is taken out. Returns where the colour swatch is when pressed.
+fn held_rows(ui: &mut Ui<'_>, f: &mut Form, x: f32, s: &mut Solid, gone: &mut bool) -> Option<f32> {
+    section_icon(ui, x, f.y - 4.0, "box", &format!("Inside: {}", s.form.label()));
+    f.skip(18.0);
+    f.note(ui, "Drag it on the icon to turn it in the glass; pick the layer above to turn them all.", true);
+    let mut name = s.name.clone();
+    if f.text(ui, "Name", "held-name", &mut name, Some(&s.label())) {
+        s.name = name;
+    }
+    pick(ui, f, "Material", &mut s.material, &Material::ALL, Material::label);
+    let mut open = None;
+    if swatch(ui, f, "Colour", Some(s.colour)) {
+        open = Some(f.y - 36.0);
+    }
+    f.slider(ui, "Turn", &mut s.spin[0], -180.0, 180.0, "°");
+    f.slider(ui, "Tilt", &mut s.spin[1], -90.0, 90.0, "°");
+    f.slider(ui, "Roll", &mut s.spin[2], -180.0, 180.0, "°");
+    f.slider(ui, "Move across", &mut s.at[0], -1.0, 1.0, "");
+    f.slider(ui, "Move up", &mut s.at[1], -1.0, 1.0, "");
+    f.slider(ui, "Move nearer", &mut s.at[2], -1.0, 1.0, "");
+    f.slider(ui, "Size", &mut s.scale, 0.05, 2.0, "×");
+    if matches!(s.form, Shape3::Slab | Shape3::Star | Shape3::Extrude) {
+        f.slider(ui, "Thickness", &mut s.depth, 0.05, 1.0, "");
+    }
+    if matches!(s.form, Shape3::Cube | Shape3::Cylinder | Shape3::Slab | Shape3::Extrude) {
+        percent(ui, f, "Rounding", &mut s.bevel);
+    }
+    if matches!(s.material, Material::Glass | Material::Crystal) {
+        f.slider(ui, "Refraction", &mut s.ior, 1.0, 2.4, "");
+        percent(ui, f, "Rainbow", &mut s.dispersion);
+    }
+    if s.material.clear() {
+        percent(ui, f, "Colour depth", &mut s.density);
+    }
+    if s.material == Material::Crystal {
+        percent(ui, f, "Cloudiness", &mut s.haze);
+    }
+    percent(ui, f, "Roughness", &mut s.rough);
+    f.skip(4.0);
+    if ui.icon_button([f.x, f.y - 12.0, f.cw, 28.0], "trash-2", "Take it out", false) {
+        *gone = true;
+    }
+    f.skip(40.0);
     open
 }
 
@@ -560,6 +684,10 @@ fn glass_rows(ui: &mut Ui<'_>, f: &mut Form, g: &mut Glass) {
         return;
     }
     percent(ui, f, "Specular", &mut g.specular);
+    // (the edge light on the outer side too, as Icon Composer's "Exterior" specular: only with some specular to show)
+    if g.specular > 0.0 {
+        percent(ui, f, "Exterior light", &mut g.exterior);
+    }
     percent(ui, f, "Blur", &mut g.blur);
     percent(ui, f, "Refractivity", &mut g.refraction);
     percent(ui, f, "Translucency", &mut g.translucency);
@@ -569,6 +697,7 @@ fn glass_rows(ui: &mut Ui<'_>, f: &mut Form, g: &mut Glass) {
     }
     percent(ui, f, "Inner shadow", &mut g.inner_shadow);
     percent(ui, f, "Glow", &mut g.glow);
+    percent(ui, f, "Coloured edge", &mut g.fringe);
     pick(ui, f, "Shadow", &mut g.shadow, ShadowKind::ALL, ShadowKind::label);
     if g.shadow != ShadowKind::None {
         percent(ui, f, "Shadow strength", &mut g.shadow_amount);
@@ -624,6 +753,7 @@ impl Composer {
             redo: Vec::new(),
             pending: None,
             drafting: false,
+            inner: None,
             model_rx: None,
             drawer: Renderer::new(),
             jobs: None,
@@ -658,6 +788,7 @@ impl Composer {
             live: true,
             live_busy: Arc::new(AtomicBool::new(false)),
             live_pending: false,
+            live_due: None,
             live_glass: false,
             live_all_due: None,
             confirm_reset_all: false,
@@ -672,8 +803,11 @@ impl Composer {
             grid_rects: Vec::new(),
             px_scale: 1.0,
             cdrag: None,
+            spray: Spray::default(),
             sel_box: None,
             save_due: false,
+            spinning: std::env::var_os("MEMRIUM_ICONS_SPIN").map(|_| (std::time::Instant::now(), 0, 0)),
+            spun: 0,
             vec: vector::Editor::new(),
             vec_layer: None,
             vec_flushed: None,
@@ -888,7 +1022,8 @@ impl Composer {
                 self.note = format!("Could not save: {e}");
             }
         }
-        self.live_write(false);
+        // (written into the theme a moment after the last change, not after every press: it is heavy for 3D objects)
+        self.live_due = Some(std::time::Instant::now());
     }
 
 
@@ -1058,6 +1193,7 @@ impl Composer {
     /// Pick layer `id`: plainly, or added to / taken out of the picked ones with Ctrl or Shift. `order` is the list as it is
     /// shown, for Shift to take the stretch up to `id`.
     fn pick(&mut self, id: u32, mods: KeyMods, order: &[u32]) {
+        self.inner = None;
         let main = match self.sel {
             Some(Sel::Node(m)) => Some(m),
             _ => None,
@@ -1221,9 +1357,20 @@ impl Composer {
             for n in nodes.iter().rev() {
                 let group = matches!(n.kind, Kind::Group(_));
                 let open = !collapsed.contains(&n.id);
-                out.push(Row { id: n.id, depth, name: n.name.clone(), group, open, shown: iconrender::effective_props(n, look).visible });
+                // (what a 3D object holds is listed under it)
+                let held = match &n.kind {
+                    Kind::Layer(l) if Solid::is(&l.svg) => Solid::from_svg(&l.svg).map(|s| s.inside.iter().map(Solid::label).collect()).unwrap_or_default(),
+                    _ => Vec::new(),
+                };
+                let shown = iconrender::effective_props(n, look).visible;
+                out.push(Row { id: n.id, depth, name: n.name.clone(), group, open, shown, holds: !held.is_empty(), inner: None });
                 if group && open {
                     walk(n.children(), depth + 1, look, collapsed, out);
+                }
+                if open {
+                    for (i, name) in held.into_iter().enumerate() {
+                        out.push(Row { id: n.id, depth: depth + 1, name, group: false, open: false, shown, holds: false, inner: Some(i) });
+                    }
                 }
             }
         }
@@ -1244,7 +1391,11 @@ impl Composer {
             self.sent = Some((self.version, self.look, by_icon));
             match &self.jobs {
                 Some(tx) => {
-                    let _ = tx.send(Job { version: self.version, look: self.look, doc: doc.clone(), flat: self.flat, n: self.n_px(), px: self.px_scale, tune: self.tune, backdrop: self.behind.clone(), behind: Vec::new(), by_icon, grid: false, small: true, draft: self.drafting });
+                    // (an object taken again: the careful picture of how it was is given up, not waited for)
+                    if self.drafting {
+                        solid::stop();
+                    }
+                    let _ = tx.send(Job { version: self.version, look: self.look, doc: doc.clone(), flat: self.flat, n: self.n_px(), px: self.px_scale, tune: self.tune, backdrop: self.behind.clone(), behind: Vec::new(), by_icon, grid: false, small: !self.drafting, draft: self.drafting });
                 }
                 None => {
                     let mut r = Renderer::new();
@@ -1255,13 +1406,14 @@ impl Composer {
                     r.draft = self.drafting;
                     let img = r.render(&doc, self.look, self.n_px());
                     r.backdrop = None;
-                    let small = small_copies(&mut r, &doc, self.look, self.px_scale);
-                    self.accept(Done::One { version: self.version, look: self.look, img, small });
+                    let small = if self.drafting { Vec::new() } else { small_copies(&mut r, &doc, self.look, self.px_scale) };
+                    self.accept(Done::One { version: self.version, look: self.look, big: pic_of(&img), img, small });
                 }
             }
         }
-        // the overview is only drawn while it is shown
-        if self.grid_sent != Some(self.version) {
+        // the overview is only drawn while it is shown, and not while an object is being turned (each look of it is drawn
+        // as well as it can be, slow for clear glass): once the pointer is up
+        if self.grid_sent != Some(self.version) && !self.drafting {
             self.grid_sent = Some(self.version);
             match &self.jobs {
                 Some(tx) => {
@@ -1284,23 +1436,58 @@ impl Composer {
     }
 
     fn accept(&mut self, d: Done) {
-        let pic = |img: &image::RgbaImage| Arc::new(Pic::from_rgba(img.width(), img.height(), img.as_raw()));
         match d {
-            Done::One { version, look, img, small } => {
+            Done::One { version, look, img, big, small } => {
                 // a picture of an older document is shown until the newer one arrives, but not after a newer one has been shown
                 if self.shown.as_ref().is_some_and(|s| s.version > version) {
                     return;
                 }
-                let small = small.iter().map(|(n, img)| (*n, pic(img))).collect();
-                self.shown = Some(Shown { version, look, big: pic(&img), img, small });
+                // (a rough picture, drawn while an object turns, comes without the small copies: the last ones stay)
+                let small = if small.is_empty() && self.shown.as_ref().is_some_and(|s| s.look == look) {
+                    self.shown.take().map(|s| s.small).unwrap_or_default()
+                } else {
+                    small.iter().map(|(n, img)| (*n, pic_of(img))).collect()
+                };
+                self.shown = Some(Shown { version, look, big, img, small });
             }
             Done::Grid { version, imgs } => {
                 if self.grid.as_ref().is_some_and(|g| g.0 > version) {
                     return;
                 }
-                self.grid = Some((version, imgs.iter().map(|(l, img)| (*l, pic(img))).collect()));
+                self.grid = Some((version, imgs.iter().map(|(l, img)| (*l, pic_of(img))).collect()));
             }
         }
+    }
+
+    /// `MEMRIUM_ICONS_SPIN=<zoom of the stage, 0.5 to 2>`: the first 3D object turns by itself, as if dragged, and every second the frames of the window
+    /// and the new pictures of the icon in them are told. Nothing is saved. For measuring the whole of it.
+    fn spin(&mut self, host: &mut Host) {
+        if self.spinning.is_none() {
+            return;
+        }
+        if let Some(z) = std::env::var("MEMRIUM_ICONS_SPIN").ok().and_then(|z| z.parse().ok()) {
+            self.set_zoom(z);
+        }
+        let full = self.n_px();
+        let Some((since, frames, pictures)) = &mut self.spinning else { return };
+        *frames += 1;
+        let version = self.shown.as_ref().map_or(0, |s| s.version);
+        if version != self.spun {
+            (*pictures, self.spun) = (*pictures + 1, version);
+        }
+        let took = since.elapsed().as_secs_f32();
+        if took >= 1.0 {
+            let side = self.shown.as_ref().map_or(0, |s| s.img.width());
+            eprintln!("[icons] turning: {:.0} frames a second, {:.0} pictures of the icon, {side} px of {full}", *frames as f32 / took, *pictures as f32 / took);
+            (*since, *frames, *pictures) = (std::time::Instant::now(), 0, 0);
+        }
+        let id = self.doc.as_ref().and_then(|d| d.layers().iter().find(|l| matches!(&l.kind, Kind::Layer(l) if Solid::is(&l.svg))).map(|l| l.id));
+        if let Some((id, mut s)) = id.and_then(|id| Some((id, self.solid_of(id)?))) {
+            s.turn += 1.0;
+            self.set_solid(id, s);
+            self.save_due = false;
+        }
+        host.redraw = true;
     }
 
     fn poll(&mut self) {
@@ -1334,6 +1521,12 @@ impl Composer {
         let doc = self.doc.as_ref()?;
         let node = doc.find(id)?;
         let Kind::Layer(layer) = &node.kind else { return None };
+        // (while an object is turned the list keeps the picture it had: it is drawn again once let go)
+        if self.drafting {
+            if let Some((_, pic)) = self.thumbs.get(&id) {
+                return Some(pic.clone());
+            }
+        }
         let p = iconrender::effective_props(node, self.look);
         let look = self.look;
         let key = hash_of(&[&|h| layer.svg.hash(h), &|h| p.fill.map(|c| c.map(|v| v.to_bits())).hash(h), &|h| look.slot().hash(h)]);
@@ -1504,6 +1697,7 @@ impl Composer {
         let scroll = view.offset;
         // (id, eye pressed, fold pressed)
         let mut click_row: Option<(u32, bool, bool)> = None;
+        let mut click_inner: Option<(u32, usize)> = None;
         // while a layer is dragged: the list scrolls when it is near an edge, and the place it would land is found as the rows go by
         let dragging = self.drag.as_ref().filter(|d| d.active).map(|d| d.id);
         let mut hint: Option<(Drop, [f32; 4])> = None;
@@ -1522,9 +1716,11 @@ impl Composer {
             if r[1] + r[3] < list[1] || r[1] > list[1] + list[3] {
                 continue;
             }
-            self.rows.push((row.id, r));
+            if row.inner.is_none() {
+                self.rows.push((row.id, r));
+            }
             last_bottom = r[1] + r[3];
-            if let Some(dragged) = dragging {
+            if let Some(dragged) = dragging.filter(|_| row.inner.is_none()) {
                 if inside(ui.mouse, [r[0], r[1] - 1.0, r[2], r[3] + 2.0]) && !self.doc.as_ref().is_some_and(|d| d.is_within(dragged, row.id)) {
                     let t = (ui.mouse[1] - r[1]) / r[3];
                     hint = Some(if row.group {
@@ -1538,7 +1734,7 @@ impl Composer {
                     });
                 }
             }
-            let on = self.sel == Some(Sel::Node(row.id)) || self.also.contains(&row.id);
+            let on = (self.sel == Some(Sel::Node(row.id)) && self.inner_of(row.id) == row.inner) || (row.inner.is_none() && self.also.contains(&row.id));
             let hov = view.hit(ui, r);
             if on {
                 ui.fill(r, 8.0, accent, 0.22);
@@ -1548,25 +1744,34 @@ impl Composer {
             let x0 = r[0] + 6.0 + row.depth as f32 * 16.0;
             let dim = if row.shown { 1.0 } else { 0.4 };
             let chev = [x0 - 2.0, r[1], 18.0, r[3]];
-            if row.group {
+            if row.group || row.holds {
                 ui.glyph(x0 + 7.0, r[1] + r[3] / 2.0, 13.0, if row.open { "chevron-down" } else { "chevron-right" }, ink, 0.7);
             }
             let tx = x0 + 20.0;
             if row.group {
                 ui.glyph(tx + 11.0, r[1] + r[3] / 2.0, 16.0, "folder-open", ink, 0.6 * dim);
+            } else if row.inner.is_some() {
+                ui.glyph(tx + 11.0, r[1] + r[3] / 2.0, 15.0, "box", ink, 0.6 * dim);
             } else if let Some(pic) = self.thumb(row.id) {
                 ui.fill([tx, r[1] + 2.0, 24.0, 24.0], 5.0, [0.62, 0.64, 0.68], 0.45 * dim);
                 ui.picture([tx + 1.0, r[1] + 3.0, 22.0, 22.0], &pic, [0.0, 0.0, 48.0, 48.0], dim);
             }
             let label = fit(ui, &row.name, 12.5, false, r[2] - (tx - r[0]) - 62.0);
             ui.text_raw(tx + 32.0, r[1] + 19.0, &label, 12.5, false, ink, 0.92 * dim, Align::Left);
+            if let Some(i) = row.inner {
+                // (a held object has no eye of its own and is not dragged: it is moved with its sliders)
+                if ui.click && hov {
+                    click_inner = Some((row.id, i));
+                }
+                continue;
+            }
             let eye = [r[0] + r[2] - 30.0, r[1], 26.0, r[3]];
             let eye_hov = view.hit(ui, eye);
             ui.glyph(eye[0] + 13.0, eye[1] + eye[3] / 2.0, 14.0, if row.shown { "eye" } else { "eye-off" }, ink, if eye_hov { 0.95 } else if row.shown { 0.5 } else { 0.8 });
             if ui.click && hov {
                 if eye_hov {
                     click_row = Some((row.id, true, false));
-                } else if row.group && ui.hit(chev) {
+                } else if (row.group || row.holds) && ui.hit(chev) {
                     click_row = Some((row.id, false, true));
                 } else {
                     click_row = Some((row.id, false, false));
@@ -1643,6 +1848,11 @@ impl Composer {
             }
         }
 
+        if let Some((id, i)) = click_inner {
+            self.also.clear();
+            self.sel = Some(Sel::Node(id));
+            self.inner = Some((id, i));
+        }
         if let Some((id, eye, fold)) = click_row {
             if eye {
                 if let Some(mut p) = self.props_of(id) {
@@ -1654,7 +1864,7 @@ impl Composer {
                     self.collapsed.insert(id);
                 }
             } else {
-                let order: Vec<u32> = rows.iter().map(|r| r.id).collect();
+                let order: Vec<u32> = rows.iter().filter(|r| r.inner.is_none()).map(|r| r.id).collect();
                 self.pick(id, ui.mods, &order);
             }
         }
@@ -1787,6 +1997,11 @@ impl Composer {
     }
 
     /// The 3D object layer `id` holds, if it is one.
+    /// Which held object of layer `id` is picked, if one is.
+    fn inner_of(&self, id: u32) -> Option<usize> {
+        self.inner.filter(|(l, _)| self.sel == Some(Sel::Node(*l)) && *l == id).map(|(_, i)| i)
+    }
+
     fn solid_of(&self, id: u32) -> Option<Solid> {
         match &self.doc.as_ref()?.find(id)?.kind {
             Kind::Layer(l) => Solid::from_svg(&l.svg),
@@ -1978,6 +2193,8 @@ impl Composer {
         let docs: Vec<IconDoc> = if all { icondoc::saved_docs() } else { self.doc.iter().cloned().collect() };
         let (tune, busy) = (self.tune, self.live_busy.clone());
         std::thread::spawn(move || {
+            // (it draws every look and size of the icon, with all the cores: behind what is done in the editor)
+            iconrender::lower_priority();
             let last = docs.len().saturating_sub(1);
             for (i, d) in docs.iter().enumerate() {
                 let _ = iconrender::build_one(d, tune, SOURCE_THEME, i == last);
@@ -2143,9 +2360,11 @@ impl Composer {
             ui.picture(rect, &s.big, [0.0, 0.0, s.img.width() as f32, s.img.height() as f32], 1.0);
         }
         self.vec.status.clear();
-        let toolbox_h = self.vec.toolbox(ui, stage[0] + 14.0, stage[1] + 56.0);
-        let _ = toolbox_h;
-        if self.drawing() {
+        self.vec.toolbox(ui, stage[0] + 14.0, stage[1] + 56.0);
+        self.spray_button(ui, [stage[0] + 70.0, stage[1] + 80.0, 48.0, 44.0]);
+        if self.spraying().is_some() {
+            self.spray_stage(ui, rect);
+        } else if self.drawing() {
             self.vec_stage(ui, stage, rect);
         } else {
             self.draw_outline(ui, rect);
@@ -2421,6 +2640,90 @@ impl Composer {
         }
     }
 
+    /// The 3D object the spray is used on: the picked layer, while the spray is in hand and no drawing tool is.
+    fn spraying(&self) -> Option<(u32, Solid)> {
+        let Some(Sel::Node(id)) = self.sel.filter(|_| self.spray.on && !self.drawing()) else { return None };
+        Some((id, self.solid_of(id)?))
+    }
+
+    /// The spray's button beside the toolbox, there while a 3D object is picked.
+    fn spray_button(&mut self, ui: &mut Ui<'_>, panel: [f32; 4]) {
+        let solid = matches!(self.sel, Some(Sel::Node(id)) if self.solid_of(id).is_some());
+        if !solid || self.drawing() {
+            return;
+        }
+        let ink = ui.ink;
+        ui.fill(panel, 16.0, ink, 0.09);
+        let r = [panel[0] + 4.0, panel[1] + 4.0, 40.0, 36.0];
+        if vector::tool_button(ui, r, "droplets", self.spray.on) {
+            self.spray.on = !self.spray.on;
+        }
+        if ui.hit(r) || self.spray.on {
+            self.vec.status = "Hold to spray water. Alt wipes it off, Esc ends.".into();
+        }
+    }
+
+    /// The spray over the icon: while the button is down, drops land on the object under the pointer (with Alt they are
+    /// wiped off). One press is one step of Undo.
+    fn spray_stage(&mut self, ui: &mut Ui<'_>, rect: [f32; 4]) {
+        let Some((id, mut s)) = self.spraying() else { return };
+        let Some(doc) = &self.doc else { return };
+        let reach = self.spray.wide * rect[2] / 2.0;
+        let m = ui.mouse;
+        let over = inside(m, rect);
+        if over {
+            ui.want_cursor(Cursor::Crosshair);
+            for (grow, c) in [(1.0, [0.0; 3]), (0.0, [1.0; 3])] {
+                ui.ring([m[0] - reach - grow, m[1] - reach - grow, (reach + grow) * 2.0, (reach + grow) * 2.0], reach + grow, 1.0, c, 0.7);
+            }
+        }
+        if !ui.held || !(over || self.spray.last.is_some()) || self.picker.is_some() {
+            (self.spray.last, self.spray.due) = (None, 0.0);
+            return;
+        }
+        let from = match self.spray.last {
+            Some(p) => p,
+            // (only a press that began on the icon)
+            None if ui.click => m,
+            None => return,
+        };
+        let Some((scale, off, true)) = Renderer::placement(doc, self.look, id) else { return };
+        // (the picture's pixels here are the screen's: only the ratio matters)
+        let view = solid::View { centre: [rect[2] * (0.5 + off[0]), rect[3] * (0.5 + off[1])], unit: rect[2] * scale * 0.43, samples: 1, plate: [0.0, rect[2]], card: false, shadow: false };
+        let was = s.drops.len();
+        let mut changed = false;
+        if ui.mods.alt {
+            for k in 0..=4 {
+                let t = k as f32 / 4.0;
+                let p = [from[0] + (m[0] - from[0]) * t - rect[0], from[1] + (m[1] - from[1]) * t - rect[1]];
+                if let Some([at, _]) = solid::touch(&s, &view, &[p])[0] {
+                    s.wipe(at, reach / view.unit);
+                }
+            }
+            changed = s.drops.len() != was;
+        } else {
+            self.spray.due += (20.0 + 380.0 * self.spray.flow * self.spray.flow) * ui.dt().min(0.05) + if self.spray.last.is_none() { 4.0 } else { 0.0 };
+            let many = self.spray.due as usize;
+            self.spray.due -= many as f32;
+            let spots: Vec<[f32; 2]> = (0..many)
+                .map(|_| {
+                    // (all along the way since the last frame; thicker in the middle)
+                    let (t, a, r) = (self.spray.next(), self.spray.next() * std::f32::consts::TAU, self.spray.next().powf(0.75) * reach);
+                    [from[0] + (m[0] - from[0]) * t - rect[0] + r * a.cos(), from[1] + (m[1] - from[1]) * t - rect[1] + r * a.sin()]
+                })
+                .collect();
+            for [at, up] in solid::touch(&s, &view, &spots).into_iter().flatten() {
+                // (many small ones, a large one now and then)
+                let r = 0.006 + 0.012 * self.spray.size + 0.09 * self.spray.size * self.spray.next().powi(5);
+                changed |= s.wet(at, up, r);
+            }
+        }
+        self.spray.last = Some(m);
+        if changed {
+            self.set_solid(id, s);
+        }
+    }
+
     /// The selected layer or group is outlined on the icon, with handles at the corners of its box. A press picks the layer
     /// under the pointer, and dragging moves it; dragging a corner handle scales it. The arrow keys nudge it.
     fn draw_outline(&mut self, ui: &mut Ui<'_>, rect: [f32; 4]) {
@@ -2434,8 +2737,11 @@ impl Composer {
             if ui.held {
                 if let Some(mut s) = self.solid_of(id) {
                     let (dx, dy) = (ui.mouse[0] - from[0], ui.mouse[1] - from[1]);
-                    s.turn = (t0[0] + dx * 0.6 + 180.0).rem_euclid(360.0) - 180.0;
-                    s.tilt = (t0[1] + dy * 0.6).clamp(-90.0, 90.0);
+                    let (turn, tilt) = ((t0[0] + dx * 0.6 + 180.0).rem_euclid(360.0) - 180.0, (t0[1] + dy * 0.6).clamp(-90.0, 90.0));
+                    match self.inner_of(id).filter(|&i| i < s.inside.len()) {
+                        Some(i) => (s.inside[i].spin[0], s.inside[i].spin[1]) = (turn, tilt),
+                        None => (s.turn, s.tilt) = (turn, tilt),
+                    }
                     self.set_solid(id, s);
                 }
                 ui.want_cursor(Cursor::Move);
@@ -2550,7 +2856,12 @@ impl Composer {
                         if let Some(p) = self.props_of(id) {
                             let others = self.also.iter().filter_map(|&o| Some((o, self.props_of(o)?))).collect();
                             // a 3D object turns under the pointer; Alt moves it
-                            let turn = self.solid_of(id).filter(|_| !ui.mods.alt && self.also.is_empty()).map(|s| [s.turn, s.tilt]);
+                            // (a picked held object turns in its glass)
+                            let held = self.inner_of(id);
+                            let turn = self.solid_of(id).filter(|_| !ui.mods.alt && self.also.is_empty()).map(|s| match held.and_then(|i| s.inside.get(i)) {
+                                Some(h) => [h.spin[0], h.spin[1]],
+                                None => [s.turn, s.tilt],
+                            });
                             self.cdrag = Some(CanvasDrag { id, scale: false, from: ui.mouse, props: p, others, turn });
                         }
                     }
@@ -2668,6 +2979,23 @@ impl Composer {
         let mut open: Option<(PickTarget, [f32; 3], f32)> = None;
 
         match self.sel {
+            Some(Sel::Node(id)) if self.inner_of(id).is_some_and(|i| self.solid_of(id).is_some_and(|s| i < s.inside.len())) => {
+                let i = self.inner_of(id).unwrap_or(0);
+                if let Some(mut s) = self.solid_of(id) {
+                    let was = s.clone();
+                    let mut gone = false;
+                    if let Some(at) = held_rows(ui, &mut f, x, &mut s.inside[i], &mut gone) {
+                        open = Some((PickTarget::HeldColour(i), s.inside[i].colour, at));
+                    }
+                    if gone {
+                        s.inside.remove(i);
+                        self.inner = None;
+                    }
+                    if s != was {
+                        self.set_solid(id, s);
+                    }
+                }
+            }
             Some(Sel::Node(id)) => {
                 if let Some(node) = doc.find(id) {
                     let mut name = node.name.clone();
@@ -2682,9 +3010,41 @@ impl Composer {
                     if let Some(s) = &solid_now {
                         let mut s = s.clone();
                         let was = s.clone();
+                        // the water on it
+                        ui.row(f.x, f.y, "Water drops");
+                        let clear = !s.drops.is_empty();
+                        let bw = (f.cw - 110.0 - 8.0) / if clear { 2.0 } else { 1.0 } + if clear { 0.0 } else { 8.0 };
+                        if ui.icon_button([f.x + 110.0, f.y - 14.0, bw, 28.0], "droplets", "Spray", self.spray.on) {
+                            self.spray.on = !self.spray.on;
+                            if self.drawing() {
+                                self.vec.set_tool(vector::Tool::Layer);
+                            }
+                        }
+                        if clear && ui.icon_button([f.x + 118.0 + bw, f.y - 14.0, bw, 28.0], "eraser", "Dry", false) {
+                            s.drops.clear();
+                        }
+                        f.skip(40.0);
+                        if self.spray.on {
+                            percent(ui, &mut f, "Drop size", &mut self.spray.size);
+                            percent(ui, &mut f, "Flow", &mut self.spray.flow);
+                            let mut wide = self.spray.wide * 100.0;
+                            f.slider(ui, "Spray width", &mut wide, 3.0, 60.0, "%");
+                            self.spray.wide = wide / 100.0;
+                        }
                         if let Some(at) = solid_rows(ui, &mut f, x, &mut s) {
                             open = Some((PickTarget::SolidColour, s.colour, at));
                         }
+                        // something to hold inside it (seen through it when it is clear glass), listed under the layer
+                        ui.row(f.x, f.y, "Put inside");
+                        let bw = (f.cw - 110.0 - 8.0) / 3.0;
+                        for (k, (glyph, form)) in [("circle", Shape3::Sphere), ("square", Shape3::Cube), ("cylinder", Shape3::Cylinder)].into_iter().enumerate() {
+                            if ui.icon_button([f.x + 110.0 + k as f32 * (bw + 4.0), f.y - 14.0, bw, 28.0], glyph, "", false) {
+                                s.inside.push(Solid::held(form));
+                                self.collapsed.remove(&id);
+                                self.inner = Some((id, s.inside.len() - 1));
+                            }
+                        }
+                        f.skip(40.0);
                         if s != was {
                             self.set_solid(id, s);
                         }
@@ -3045,6 +3405,14 @@ impl Composer {
                     }
                 }
             }
+            PickTarget::HeldColour(i) => {
+                if let Some(Sel::Node(id)) = self.sel {
+                    if let Some(mut s) = self.solid_of(id).filter(|s| i < s.inside.len()) {
+                        s.inside[i].colour = rgb;
+                        self.set_solid(id, s);
+                    }
+                }
+            }
             PickTarget::LayerFill => {
                 if let Some(Sel::Node(id)) = self.sel {
                     if let Some(mut p) = self.props_of(id) {
@@ -3217,7 +3585,7 @@ impl Composer {
                 }
             };
             let out = iconrender::theme_dir();
-            let result = iconrender::build_theme(&docs, SOURCE_THEME, &out, &|| flag.load(Ordering::Relaxed), &|d, t| wake(Msg::Progress(d, t)));
+            let result = iconrender::build_theme(&docs, SOURCE_THEME, &out, false, &|| flag.load(Ordering::Relaxed), &|d, t| wake(Msg::Progress(d, t)));
             wake(Msg::Done(result));
         });
         self.build = Some(Build { rx, cancel, done: 0, total });
@@ -3269,6 +3637,7 @@ fn tune_groups() -> [(&'static str, Vec<TuneRow>); 5] {
             ("Specular", |t| t.specular, |t, v| t.specular = v, 2.0),
             ("Edge line", |t| t.edge_line, |t, v| t.edge_line = v, 2.0),
             ("Edge width", |t| t.edge_width, |t, v| t.edge_width = v, 4.0),
+            ("Plate edge", |t| t.plate_edge, |t, v| t.plate_edge = v, 8.0),
             ("Edge sharpness", |t| t.edge_sharp, |t, v| t.edge_sharp = v, 4.0),
             ("Soft light", |t| t.soft_light, |t, v| t.soft_light = v, 3.0),
             ("Rim light", |t| t.rim, |t, v| t.rim = v, 3.0),
@@ -3698,7 +4067,24 @@ impl App for Composer {
         let (done_tx, done_rx) = channel::<Done>();
         let wake = waker.clone();
         std::thread::spawn(move || {
+            // (the preview's careful pictures are given up when the object is taken again)
+            solid::stoppable(true);
+            // (one picture at a time, waited for: its passes take all the cores)
+            memrium_core::iconrender::use_all_cores(true);
             let mut renderer = Renderer::new();
+            // the pictures drawn while an object turns are as careful as the time allows: on the processor about 30 a
+            // second, on the dedicated card 60 (see `Rough`). On the processor, when there is time to spare first at full size, then with all the bounces and
+            // a jittered ray, then with all the rays (the final picture); when they come too slow, fewer rays first, then
+            // smaller (shown stretched to the stage: soft while it turns, sharp once it is let go)
+            let mut rough_scale = 1.0f32;
+            let mut rough_samples = 0u32;
+            let mut rough_card = false;
+            // (the time of the rough pictures, an average of the last few: one slow picture, the processor busy with
+            // something else for a moment, does not make the next ones rough)
+            let mut rough_ms = 0.0f32;
+            let mut rough_seen = 0u32;
+            // (the last rough picture was as careful as the final one: once let go, there is nothing more to draw)
+            let mut rough_full = false;
             // requests that arrived while the six looks were being drawn
             let mut carry: Vec<Job> = Vec::new();
             loop {
@@ -3725,12 +4111,88 @@ impl App for Composer {
                     renderer.backdrop = job.backdrop;
                     renderer.tint_by_icon = job.by_icon;
                     renderer.draft = job.draft;
-                    let img = renderer.render(&job.doc, job.look, job.n);
+                    let begun = solid::stops();
+                    // a careful picture of 3D objects takes a while: a quick one (a ray a pixel) is shown first
+                    let traced = job.doc.layers().iter().any(|l| matches!(&l.kind, Kind::Layer(l) if Solid::is(&l.svg)));
+                    if !job.draft && traced && !rough_full {
+                        renderer.quick = true;
+                        let img = renderer.render(&job.doc, job.look, job.n);
+                        renderer.quick = false;
+                        if solid::stops() != begun {
+                            continue;
+                        }
+                        if done_tx.send(Done::One { version: job.version, look: job.look, big: pic_of(&img), img, small: Vec::new() }).is_err() {
+                            break;
+                        }
+                        wake.wake();
+                        // (a newer picture asked for: this one is out of date already)
+                        if let Ok(next) = job_rx.try_recv() {
+                            let newer = !next.grid;
+                            carry.push(next);
+                            if newer {
+                                continue;
+                            }
+                        }
+                    }
+                    let n = if job.draft { ((job.n as f32 * rough_scale) as u32).clamp(job.n.min(160), job.n) } else { job.n };
+                    // (the card begins with a ray a pixel, see `next_rough`)
+                    if solid::on_card() && !rough_card {
+                        (rough_card, rough_samples) = (true, rough_samples.max(1));
+                    }
+                    renderer.draft_samples = rough_samples;
+                    let since = std::time::Instant::now();
+                    let img = renderer.render(&job.doc, job.look, n);
+                    if job.draft {
+                        let card = solid::on_card();
+                        // (the rest of the 16 ms of a frame goes to showing it)
+                        let aim: f32 = if card { 11.5 } else { 30.0 };
+                        let this = since.elapsed().as_secs_f32() * 1000.0;
+                        // (on the card the first two of a new size are slower: what lies under the object is drawn again)
+                        let fresh = if card { 3 } else { 1 };
+                        rough_ms = if rough_seen < fresh { this } else { rough_ms * 0.6 + this * 0.4 };
+                        rough_seen += 1;
+                        let ms = rough_ms;
+                        let full = Renderer::full_samples(job.n as usize);
+                        // (a stage made bigger has fewer rays at the most)
+                        rough_samples = rough_samples.min(full);
+                        let before = (rough_samples, rough_scale);
+                        rough_full = n == job.n && rough_samples >= full;
+                        // (how much longer the next step takes, measured: much of a picture is not the rays)
+                        let grows = |s: u32| [1.4, 1.5, 1.8].get(s as usize).copied().unwrap_or(2.0);
+                        if std::env::var_os("MEMRIUM_ICONS_DRAFT_LOG").is_some() {
+                            eprintln!("[icons] turning: {n} of {} px, {} rays a side, {this:.0} ms (on average {ms:.0})", job.n, rough_samples);
+                        }
+                        if card {
+                            (rough_samples, rough_scale) = next_rough(ms, aim, rough_samples, rough_scale, full, grows(rough_samples));
+                        } else if ms > aim * 1.25 && rough_samples > 0 {
+                            rough_samples -= 1;
+                        } else if rough_samples == 0 && (rough_scale < 1.0 || ms > aim) {
+                            // (the time goes with the pixels, the square of the side; changed slowly)
+                            let want = rough_scale * (aim / ms.max(1.0)).sqrt();
+                            rough_scale = (rough_scale * 0.5 + want * 0.5).clamp(0.3, 1.0);
+                        } else if rough_samples < full && ms * grows(rough_samples) < aim * 0.95 {
+                            rough_samples += 1;
+                        }
+                        // (each way of drawing is judged by two pictures of its own at least)
+                        // (and on the card many more before it is drawn better: going back and forth shows)
+                        let better = rough_samples > before.0 || rough_scale > before.1;
+                        if rough_seen < if !card { 2 } else if better { 20 } else { 5 } {
+                            (rough_samples, rough_scale) = before;
+                        } else if (rough_samples, rough_scale) != before {
+                            rough_seen = 0;
+                        }
+                    } else {
+                        rough_full = false;
+                    }
                     renderer.draft = false;
                     // the small copies are not on the wallpaper, so they are drawn without it
                     renderer.backdrop = None;
-                    let small = if job.small { small_copies(&mut renderer, &job.doc, job.look, job.px) } else { Vec::new() };
-                    if done_tx.send(Done::One { version: job.version, look: job.look, img, small }).is_err() {
+                    let small = if job.small && solid::stops() == begun { small_copies(&mut renderer, &job.doc, job.look, job.px) } else { Vec::new() };
+                    // (given up half done: the object is being turned again, its rough pictures are on the way)
+                    if !job.draft && solid::stops() != begun {
+                        continue;
+                    }
+                    if done_tx.send(Done::One { version: job.version, look: job.look, big: pic_of(&img), img, small }).is_err() {
                         break;
                     }
                     wake.wake();
@@ -3740,6 +4202,7 @@ impl App for Composer {
                     renderer.tune = job.tune;
                     let mut imgs = Vec::new();
                     let mut stale = false;
+                    let begun = solid::stops();
                     for (k, l) in GRID_ORDER.iter().enumerate() {
                         // a newer request is waiting: the icon on the stage comes first, these looks are out of date anyway
                         if let Ok(next) = job_rx.try_recv() {
@@ -3750,6 +4213,10 @@ impl App for Composer {
                         renderer.backdrop = job.behind.get(k).cloned();
                         renderer.tint_by_icon = l.1;
                         imgs.push((*l, renderer.render(&job.doc, l.0, GRID_N)));
+                        if solid::stops() != begun {
+                            stale = true;
+                            break;
+                        }
                     }
                     if stale {
                         continue;
@@ -3769,6 +4236,10 @@ impl App for Composer {
     /// The picker takes the keyboard while it is open: typing in its hex field, Ctrl+C / Ctrl+V / Ctrl+A, Enter and Esc.
     /// Without it Ctrl+Z / Ctrl+Y (Ctrl+Shift+Z) go through the history.
     fn raw_key(&mut self, event: &KeyEvent, mods: &Modifiers, _serial: u32, host: &mut Host) -> bool {
+        if self.menu_open.is_none() && self.vec_menu.is_none() && self.spraying().is_some() && event.keysym == Keysym::Escape {
+            self.spray.on = false;
+            return true;
+        }
         if self.vec_menu.is_some() && event.keysym == Keysym::Escape {
             self.vec_menu = None;
             self.menu_sub.clear();
@@ -3962,6 +4433,15 @@ impl App for Composer {
     }
 
     fn tick(&mut self, host: &mut Host) {
+        if let Some(t) = self.live_due {
+            if self.drafting {
+                self.live_due = Some(std::time::Instant::now());
+            } else if t.elapsed() >= std::time::Duration::from_millis(1500) {
+                self.live_due = None;
+                self.live_write(false);
+            }
+            host.redraw = true;
+        }
         if self.live_pending && !self.live_busy.load(Ordering::Acquire) {
             self.live_write(false);
         }
@@ -3988,7 +4468,13 @@ impl App for Composer {
         if let Some(r) = finished {
             self.build = None;
             self.note = match r {
-                Ok(n) => format!("Done: {n} pictures in {}. Choose Memrium-Icons in Settings → Icons, with shape and plate set to None.", iconrender::theme_dir().display()),
+                Ok(b) if !b.failed.is_empty() => {
+                    let names: Vec<&str> = b.failed.iter().take(4).map(|f| f.0.as_str()).collect();
+                    let more = if b.failed.len() > names.len() { format!(" and {} more", b.failed.len() - names.len()) } else { String::new() };
+                    format!("Built, but {} could not be drawn: {}{more}. Their old pictures stay.", b.failed.len(), names.join(", "))
+                }
+                Ok(b) if !b.changed() => format!("Nothing has changed: all {} pictures are up to date.", b.pictures()),
+                Ok(b) => format!("Done: {} pictures drawn, {} were up to date, in {}. Choose Memrium-Icons in Settings → Icons, with shape and plate set to None.", b.drawn, b.kept, iconrender::theme_dir().display()),
                 Err(e) if e == "cancelled" => "Cancelled".into(),
                 Err(e) => format!("Could not build the theme: {e}"),
             };
@@ -4028,6 +4514,7 @@ impl App for Composer {
         // the shell shows the menus when it can; else they are along the top of this window
         let top = if host.menu_bar { 0.0 } else { MENU_H };
         let body_h = h - BAR_H - top;
+        self.spin(host);
         self.poll();
         // the document as it was when this press began, for Undo
         if ui.click {
@@ -4103,7 +4590,7 @@ impl App for Composer {
             self.draw_picker(ui, panel, host);
         }
         // a press that changed the document is one step of history
-        if !ui.held {
+        if !ui.held && self.spinning.is_none() {
             // the drag is over: the 3D objects are drawn properly
             if self.drafting {
                 self.drafting = false;
@@ -4584,6 +5071,23 @@ mod tests {
     }
 
     #[test]
+    fn the_rough_pictures_settle_at_sixty_a_second_on_the_card() {
+        // (the time of a picture: something that never changes, and the rays, by the pixels)
+        for (still, ray, sharp) in [(2.0, 1.0, true), (4.0, 11.0, true), (8.0, 23.0, false), (15.0, 60.0, false)] {
+            let time = |s: u32, k: f32| (still + ray * (s * s).max(1) as f32 * if s == 0 { 0.3 } else { 1.0 }) * k * k;
+            let (mut s, mut k) = (1, 1.0);
+            let mut last = Vec::new();
+            for _ in 0..24 {
+                (s, k) = next_rough(time(s, k), 15.0, s, k, 2, 1.5);
+                last.push((s, k));
+            }
+            let (a, b) = (last[last.len() - 1], last[last.len() - 2]);
+            assert!(time(a.0, a.1) <= 15.0 * 1.15 || a == (0, 0.6), "{still} {ray}: {last:?}");
+            assert!(!sharp || (a == b && a.1 == 1.0 && a.0 >= 1), "{still} {ray}: {last:?}");
+        }
+    }
+
+    #[test]
     fn a_layer_can_be_flipped_and_the_icon_goes_back_to_the_original() {
         let mut r = Rig::new();
         let first = r.app.doc.as_ref().unwrap().layers()[0].id;
@@ -4635,6 +5139,223 @@ mod tests {
         assert_eq!(r.app.solid_of(flat).map(|s| s.form), Some(Shape3::Extrude));
         r.app.undo_step();
         assert!(r.app.solid_of(flat).is_none(), "undo makes it flat again");
+    }
+
+    /// How long a frame of the editor takes while a 3D object is turned, the drawing of the icon left out (it is done on
+    /// the worker): `BENCH_DOC=<path of a .memicon> cargo test --release -p memrium-icons bench_turning -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn bench_turning() {
+        let mut r = Rig::new();
+        let doc = icondoc::load(std::path::Path::new(&std::env::var("BENCH_DOC").unwrap())).unwrap();
+        r.app.doc = Some(doc);
+        let (tx, rx) = std::sync::mpsc::channel();
+        drop(rx);
+        r.app.jobs = Some(tx);
+        let id = r.app.doc.as_ref().unwrap().layers()[0].id;
+        r.app.sel = Some(Sel::Node(id));
+        r.frame();
+        // (the button is down on the object, as in a drag: nothing is saved until it is let go)
+        r.state.pointer_move([r.app.big_rect[0] + r.app.big_rect[2] / 2.0, r.app.big_rect[1] + r.app.big_rect[3] / 2.0]);
+        r.frame();
+        r.state.pointer_down([r.app.big_rect[0] + r.app.big_rect[2] / 2.0, r.app.big_rect[1] + r.app.big_rect[3] / 2.0]);
+        r.frame();
+        for held in [None, Some(0)] {
+            r.app.inner = held.map(|i| (id, i));
+            let mut times = Vec::new();
+            for _ in 0..40 {
+                let mut s = r.app.solid_of(id).unwrap();
+                s.turn += 1.0;
+                r.app.set_solid(id, s);
+                let t = std::time::Instant::now();
+                r.frame();
+                times.push(t.elapsed().as_secs_f32() * 1000.0);
+            }
+            eprintln!("held {held:?}: frames {:?} ms", times.iter().map(|t| t.round() as i32).collect::<Vec<_>>());
+        }
+    }
+
+    /// A film of the editor with 3D icons turning, 1920 x 1080 at 60 frames a second, the icon as careful as it is drawn while
+    /// it is dragged on a dedicated card (560 of 640 px, a ray a pixel):
+    /// `RECORD_DOCS=<a.memicon:b.memicon> RECORD_TO=<film.mp4> cargo test --release --bin memrium_icons record_turning -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn record_turning() {
+        use std::io::Write;
+        const FW: usize = 1920;
+        const FH: usize = 1080;
+        let frames: usize = std::env::var("RECORD_FRAMES").ok().and_then(|v| v.parse().ok()).unwrap_or(360);
+        let mut r = Rig::new();
+        r.app.backdrop = 3;
+        // (the user's own glass, not the plain one the tests are made with)
+        r.app.tune = GlassTune::load();
+        let (tx, _rx) = std::sync::mpsc::channel();
+        r.app.jobs = Some(tx);
+        memrium_core::iconrender::wait_for_card(std::time::Duration::from_secs(60));
+        memrium_core::iconrender::use_all_cores(true);
+        let mut film = std::process::Command::new("ffmpeg")
+            .args(["-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "bgra", "-s", "1920x1080", "-r", "60", "-i", "-", "-c:v", "libx264", "-preset", "fast", "-crf", "15", "-pix_fmt", "yuv420p", "-movflags", "+faststart"])
+            .arg(std::env::var("RECORD_TO").unwrap())
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut pipe = film.stdin.take().unwrap();
+        let (mut times, mut buf) = (Vec::new(), vec![0u8; FW * FH * 4]);
+        for path in std::env::var("RECORD_DOCS").unwrap().split(':') {
+            let doc = icondoc::load(std::path::Path::new(path)).unwrap();
+            let ids: Vec<u32> = doc.layers().iter().filter(|l| matches!(&l.kind, Kind::Layer(l) if Solid::is(&l.svg))).map(|l| l.id).collect();
+            let first: Vec<Solid> = ids.iter().map(|id| match &doc.find(*id).unwrap().kind { Kind::Layer(l) => Solid::from_svg(&l.svg).unwrap(), _ => unreachable!() }).collect();
+            r.app.doc = Some(doc);
+            r.app.shown = None;
+            r.app.thumbs.clear();
+            r.app.sel = None;
+            r.app.set_zoom(2.0);
+            let mut draw = Renderer::new();
+            draw.tune = r.app.tune;
+            // (the looks along the bottom)
+            let looks = GRID_ORDER.iter().map(|l| (*l, { draw.tint_by_icon = l.1; draw.render(r.app.doc.as_ref().unwrap(), l.0, GRID_N) })).collect();
+            draw.tint_by_icon = false;
+            r.app.version += 1;
+            r.app.accept(Done::Grid { version: r.app.version, imgs: looks });
+            (draw.draft, draw.draft_samples) = (true, 1);
+            // (let go at the end: drawn with all the care, as the editor does)
+            for k in 0..frames + 60 {
+                let still = k >= frames;
+                draw.draft = !still;
+                // (a whole turn, tipped to and fro on the way; it ends as it began)
+                let a = k.min(frames) as f32 / frames as f32 * std::f32::consts::TAU;
+                for (id, s) in ids.iter().zip(&first) {
+                    r.app.set_solid(*id, Solid { turn: s.turn + a.to_degrees(), tilt: s.tilt + 14.0 * a.sin(), ..s.clone() });
+                }
+                r.app.sent = Some((r.app.version, r.app.look, false));
+                let t = std::time::Instant::now();
+                draw.backdrop = r.app.behind.clone();
+                let img = draw.render(r.app.doc.as_ref().unwrap(), r.app.look, if still { 640 } else { 560 });
+                if !still {
+                    times.push(t.elapsed().as_secs_f32() * 1e3);
+                }
+                let big = pic_of(&img);
+                r.app.accept(Done::One { version: r.app.version, look: r.app.look, img, big, small: Vec::new() });
+                buf.fill(0);
+                let mut canvas = Canvas::new(&mut buf, FW, FH);
+                let mut painter = SoftDraw::new(&mut canvas, &mut r.gfx);
+                let dt = r.state.begin_frame();
+                let mut ui = Ui::new(&mut painter, &mut r.state, Style::new(true, [0.23, 0.55, 1.0]), dt);
+                r.app.draw(&mut ui, [FW as f32, FH as f32], &mut r.host);
+                let seen = ui.edit_seen;
+                r.state.end_frame(seen);
+                r.app.save_due = false;
+                r.app.drafting = true;
+                pipe.write_all(&buf).unwrap();
+            }
+        }
+        drop(pipe);
+        assert!(film.wait().unwrap().success());
+        times.sort_by(f32::total_cmp);
+        eprintln!("the icon: {:.1} ms a picture, 99 of 100 within {:.1} ms", times[times.len() / 2], times[times.len() * 99 / 100]);
+    }
+
+    /// How long a picture of a 3D icon takes while it turns, by the rays a pixel and the size:
+    /// `BENCH_DOC=<file.memicon> cargo test --release --bin memrium_icons bench_draft -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_draft() {
+        let mut doc = icondoc::load(std::path::Path::new(&std::env::var("BENCH_DOC").unwrap())).unwrap();
+        let id = doc.layers().iter().find(|l| matches!(&l.kind, Kind::Layer(l) if Solid::is(&l.svg))).expect("a 3D layer").id;
+        let mut r = Renderer::new();
+        r.draft = true;
+        memrium_core::iconrender::wait_for_card(std::time::Duration::from_secs(60));
+        memrium_core::iconrender::use_all_cores(std::env::var_os("NARROW").is_none());
+        for n in [740u32, 1000] {
+            for samples in 0..=Renderer::full_samples(n as usize) {
+                r.draft_samples = samples;
+                let mut times = vec![];
+                for k in 0..6 {
+                    // (turned a little every time: no picture comes from the cache)
+                    let Some(Kind::Layer(l)) = doc.find_mut(id).map(|l| &mut l.kind) else { unreachable!() };
+                    let mut s = Solid::from_svg(&l.svg).unwrap();
+                    s.turn += 1.0 + k as f32;
+                    l.svg = s.to_svg();
+                    let t = std::time::Instant::now();
+                    let _ = r.render(&doc, Appearance::Default, n);
+                    times.push(t.elapsed().as_secs_f32() * 1000.0);
+                }
+                eprintln!("{n} px, {samples} rays a side: {:?} ms", times.iter().skip(1).map(|t| t.round() as i32).collect::<Vec<_>>());
+            }
+        }
+    }
+
+    /// The spray wets the object under it as long as the button is down; Undo takes the whole press back, Alt wipes, and the
+    /// object is not turned meanwhile.
+    #[test]
+    fn the_spray_leaves_drops_on_the_object() {
+        let mut r = Rig::new();
+        let mut host = Host::default();
+        r.app.bar_action(700, &mut host);
+        let Some(Sel::Node(cube)) = r.app.sel else { panic!("the new object is picked") };
+        r.frame();
+        let dry = r.app.solid_of(cube).unwrap();
+        r.app.spray.on = true;
+        r.frame();
+        let b = r.app.big_rect;
+        let spot = |x: f32, y: f32| [b[0] + b[2] * x, b[1] + b[3] * y];
+        let stroke = |r: &mut Rig| {
+            r.state.pointer_move(spot(0.45, 0.5));
+            r.frame();
+            r.state.pointer_down(spot(0.45, 0.5));
+            for k in 0..8 {
+                r.state.pointer_move(spot(0.45 + k as f32 * 0.02, 0.5));
+                r.frame();
+            }
+            r.state.pointer_up();
+            r.frame();
+        };
+        stroke(&mut r);
+        let wet = r.app.solid_of(cube).unwrap();
+        assert!(wet.drops.len() > 5, "{} drops", wet.drops.len());
+        assert_eq!((wet.turn, wet.tilt), (dry.turn, dry.tilt), "it is sprayed, not turned");
+        // (every drop lies on the surface: a cube of 0.62, seen from the front)
+        assert!(wet.drops.iter().all(|d| d[..3].iter().any(|v| (v.abs() - 0.62).abs() < 0.12)));
+        r.app.undo_step();
+        assert_eq!(r.app.solid_of(cube).unwrap().drops.len(), 0, "one press is one step");
+        r.app.redo_step();
+        assert_eq!(r.app.solid_of(cube).unwrap().drops, wet.drops);
+        r.state.mods.alt = true;
+        r.app.spray.wide = 0.6;
+        stroke(&mut r);
+        assert!(r.app.solid_of(cube).unwrap().drops.len() < wet.drops.len() / 2, "wiped off");
+        r.state.mods.alt = false;
+        assert!(r.key(Keysym::Escape, "", false));
+        assert!(!r.app.spray.on);
+    }
+
+    #[test]
+    fn what_a_glass_holds_is_listed_under_it_and_edited_on_its_own() {
+        let mut r = Rig::new();
+        let mut host = Host::default();
+        r.app.bar_action(700, &mut host);
+        let Some(Sel::Node(cube)) = r.app.sel else { panic!("the new object is picked") };
+        let mut s = r.app.solid_of(cube).unwrap();
+        s.inside.push(Solid { name: "Heart".into(), ..Solid::held(Shape3::Sphere) });
+        r.app.set_solid(cube, s);
+        let rows = r.app.rows_of();
+        let held: Vec<&Row> = rows.iter().filter(|w| w.inner.is_some()).collect();
+        assert_eq!(held.len(), 1);
+        assert_eq!((held[0].id, held[0].name.as_str()), (cube, "Heart"));
+        assert!(rows.iter().any(|w| w.id == cube && w.holds));
+        // picked, its own settings change it and not the glass
+        r.app.inner = Some((cube, 0));
+        assert_eq!(r.app.inner_of(cube), Some(0));
+        r.frame();
+        let mut s = r.app.solid_of(cube).unwrap();
+        s.inside[0].at = [0.2, 0.1, 0.0];
+        r.app.set_solid(cube, s);
+        assert_eq!(r.app.solid_of(cube).unwrap().inside[0].at, [0.2, 0.1, 0.0]);
+        // picking the layer again leaves the held object
+        let order = [cube];
+        r.app.pick(cube, KeyMods::default(), &order);
+        assert_eq!(r.app.inner_of(cube), None);
+        r.frame();
     }
 
     #[test]
