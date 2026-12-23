@@ -6,12 +6,15 @@ use super::*;
 /// percent of 1, or an amount added to every layer's glass).
 pub(super) type TuneRow = (&'static str, fn(&GlassTune) -> f32, fn(&mut GlassTune, f32), f32);
 
+/// The title and the two rows of presets over the sliders of the glass window.
+const PRESETS_H: f32 = 124.0;
+
 /// The sliders of the glass window, in groups with a heading each.
 pub(super) fn tune_groups() -> [(&'static str, Vec<TuneRow>); 5] {
     [
         ("Light", vec![
             ("Specular", |t| t.specular, |t, v| t.specular = v, 2.0),
-            ("Edge line", |t| t.edge_line, |t, v| t.edge_line = v, 2.0),
+            ("Edge line", |t| t.edge_line, |t, v| t.edge_line = v, 6.0),
             ("Edge width", |t| t.edge_width, |t, v| t.edge_width = v, 4.0),
             ("Plate edge", |t| t.plate_edge, |t, v| t.plate_edge = v, 8.0),
             ("Edge sharpness", |t| t.edge_sharp, |t, v| t.edge_sharp = v, 4.0),
@@ -20,6 +23,9 @@ pub(super) fn tune_groups() -> [(&'static str, Vec<TuneRow>); 5] {
             ("Sheen", |t| t.sheen, |t, v| t.sheen = v, 4.0),
             ("Sharpness", |t| t.sharp, |t, v| t.sharp = v, 2.5),
             ("Glass edge", |t| t.edge_glow, |t, v| t.edge_glow = v, 2.0),
+            ("Coloured light", |t| t.hue_mix, |t, v| t.hue_mix = v, 1.0),
+            ("Dark sides", |t| t.edge_dark, |t, v| t.edge_dark = v, 3.0),
+            ("Deep edge", |t| t.inner_dark, |t, v| t.inner_dark = v, 2.0),
         ]),
         ("Lens", vec![
             ("Refractivity", |t| t.refraction, |t, v| t.refraction = v, 2.0),
@@ -37,7 +43,7 @@ pub(super) fn tune_groups() -> [(&'static str, Vec<TuneRow>); 5] {
         ]),
         ("Shadow", vec![
             ("Shadow", |t| t.shadow, |t, v| t.shadow = v, 2.0),
-            ("Shadow reach", |t| t.shadow_dist, |t, v| t.shadow_dist = v, 2.0),
+            ("Shadow reach", |t| t.shadow_dist, |t, v| t.shadow_dist = v, 4.0),
             ("Shadow softness", |t| t.shadow_soft, |t, v| t.shadow_soft = v, 3.0),
         ]),
         ("Shape", vec![("Corners", |t| t.corner, |t, v| t.corner = v, 2.0)]),
@@ -68,7 +74,7 @@ impl Composer {
         // as tall as the sliders need, or as the window allows (the sliders scroll)
         let w = 340.0;
         let y = self.glass_pos[1].clamp(0.0, (win[3] - 200.0).max(0.0));
-        let h = (self.glass_height + 100.0 + 56.0).min(win[3] - y - 10.0).max(260.0);
+        let h = (self.glass_height + PRESETS_H + 8.0 + 56.0).min(win[3] - y - 10.0).max(260.0);
         let x = if self.glass_pos[0] < 0.0 { win[2] - RIGHT_W - w - 14.0 } else { self.glass_pos[0] };
         [x.clamp(0.0, (win[2] - w).max(0.0)), y, w, h]
     }
@@ -108,15 +114,15 @@ impl Composer {
         // the presets
         let before = self.tune;
         let mut t = before;
-        let bw = (r[2] - 32.0 - 4.0 * 4.0) / 5.0;
+        let bw = (r[2] - 32.0 - 2.0 * 4.0) / 3.0;
         for (i, (name, preset)) in GLASS_PRESETS.iter().enumerate() {
-            let preset = GlassTune { plate: before.plate, clear: before.clear, colour_clear: before.colour_clear, dress: before.dress, ..*preset };
-            if ui.button([r[0] + 16.0 + i as f32 * (bw + 4.0), r[1] + 52.0, bw, 28.0], name, t == preset) {
+            let preset = preset.chosen_over(&before);
+            if ui.button([r[0] + 16.0 + (i % 3) as f32 * (bw + 4.0), r[1] + 52.0 + (i / 3) as f32 * 32.0, bw, 28.0], name, t == preset) {
                 t = preset;
             }
         }
         // the sliders scroll between the presets and the reset button; what is scrolled out takes no clicks
-        let list = [r[0], r[1] + 92.0, r[2], r[3] - 92.0 - 56.0];
+        let list = [r[0], r[1] + PRESETS_H, r[2], r[3] - PRESETS_H - 56.0];
         let page = widgets::scroll_area(ui, list, self.glass_height + 8.0, &mut self.glass_scroll).fence(ui);
         let mut f = Form::new(r[0] + 16.0, list[1] + 14.0 - page.offset, r[2] - 32.0, 34.0);
         let start = f.y;
@@ -147,130 +153,12 @@ impl Composer {
         }
     }
 
-    /// The menu bar along the top of the window (only when the shell does not show the menus itself), and the open menu.
-    pub(super) fn draw_menu_strip(&mut self, ui: &mut Ui<'_>, w: f32, host: &mut Host) {
-        let (ink, accent) = (ui.ink, ui.accent);
-        let strip = [0.0, 0.0, w, MENU_H];
-        self.panel_bg(ui, strip);
-        chebrium::widgets::hline(ui, [0.0, MENU_H - 1.0, w, 1.0]);
-        let menus = self.bar_menus();
-        let mut x = 8.0;
-        let mut titles: Vec<[f32; 4]> = Vec::new();
-        for (i, m) in menus.iter().enumerate() {
-            let tw = ui.measure(&m.title, 13.0, false) + 22.0;
-            let r = [x, 3.0, tw, MENU_H - 6.0];
-            titles.push(r);
-            let on = self.menu_open == Some(i);
-            let hov = ui.hit(r);
-            if on {
-                ui.fill(r, 7.0, accent, 0.9);
-            } else if hov {
-                ui.fill(r, 7.0, ink, 0.10);
-            }
-            ui.text(r[0] + tw / 2.0, r[1] + r[3] / 2.0 + 4.5, &m.title, 13.0, on, if on { [1.0; 3] } else { ink }, 0.95, Align::Center);
-            if hov {
-                ui.want_cursor(Cursor::Pointer);
-                if ui.click {
-                    // a press on the open one closes it; with one open, passing over another opens that
-                    self.menu_open = if on { None } else { Some(i) };
-                    self.menu_sub.clear();
-                } else if self.menu_open.is_some() && !on {
-                    self.menu_open = Some(i);
-                    self.menu_sub.clear();
-                }
-            }
-            x += tw + 2.0;
-        }
-        let Some(open) = self.menu_open else { return };
-        let Some(menu) = menus.get(open) else {
-            self.menu_open = None;
-            return;
-        };
-        let mut chosen = None;
-        let mut rects = vec![];
-        let at = titles[open];
-        self.menu_panel(ui, &menu.items, 0, at[0], MENU_H - 2.0, w, &mut chosen, &mut rects);
-        if let Some(id) = chosen {
-            self.menu_open = None;
-            self.menu_sub.clear();
-            self.bar_action(id, host);
-            host.redraw = true;
-        } else if ui.click && !titles.iter().chain(rects.iter()).any(|r| inside(ui.mouse, *r)) {
-            self.menu_open = None;
-            self.menu_sub.clear();
-        }
-        host.redraw = true;
-    }
-
-    /// One dropdown of the bar (and, below it, the submenu that is open in it). `chosen` gets the id that was pressed.
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn menu_panel(&mut self, ui: &mut Ui<'_>, items: &[Item], depth: usize, x: f32, y: f32, win_w: f32, chosen: &mut Option<u32>, rects: &mut Vec<[f32; 4]>) {
-        let (ink, accent) = (ui.ink, ui.accent);
-        const ROW: f32 = 26.0;
-        const SEP: f32 = 9.0;
-        let mut w = 190.0f32;
-        for it in items.iter().filter(|i| !i.separator) {
-            let key = if it.key.is_empty() { 0.0 } else { ui.measure(&it.key, 11.5, false) + 24.0 };
-            w = w.max(ui.measure(&it.label, 13.0, false) + key + 64.0);
-        }
-        let h: f32 = items.iter().map(|i| if i.separator { SEP } else { ROW }).sum::<f32>() + 12.0;
-        let x = x.min(win_w - w - 6.0).max(4.0);
-        let panel = [x, y, w, h];
-        rects.push(panel);
-        ui.fill([x - 1.0, y - 1.0, w + 2.0, h + 2.0], 11.0, ink, 0.16);
-        ui.fill(panel, 10.0, card_color(ui), 0.985);
-        let mut yy = y + 6.0;
-        let mut sub_at = None;
-        for (i, it) in items.iter().enumerate() {
-            if it.separator {
-                chebrium::widgets::hline(ui, [x + 10.0, yy + SEP / 2.0, w - 20.0, 1.0]);
-                yy += SEP;
-                continue;
-            }
-            let r = [x + 5.0, yy, w - 10.0, ROW];
-            let hov = ui.hit(r) && it.enabled;
-            let open_sub = self.menu_sub.get(depth) == Some(&i) && !it.sub.is_empty();
-            if hov || open_sub {
-                ui.fill(r, 6.0, accent, if hov { 0.9 } else { 0.35 });
-            }
-            let text = if hov { [1.0; 3] } else { ink };
-            let a = if it.enabled { 0.95 } else { 0.35 };
-            if it.checked {
-                ui.glyph(r[0] + 14.0, r[1] + ROW / 2.0, 13.0, "check", text, a);
-            }
-            ui.text(r[0] + 28.0, r[1] + ROW / 2.0 + 4.5, &it.label, 13.0, false, text, a, Align::Left);
-            if !it.sub.is_empty() {
-                ui.glyph(r[0] + r[2] - 14.0, r[1] + ROW / 2.0, 13.0, "chevron-right", text, a);
-            } else if !it.key.is_empty() {
-                ui.text(r[0] + r[2] - 12.0, r[1] + ROW / 2.0 + 4.5, &it.key, 11.5, false, text, a * 0.6, Align::Right);
-            }
-            if hov {
-                // the pointer decides which submenu is open at this depth
-                self.menu_sub.truncate(depth);
-                if !it.sub.is_empty() {
-                    self.menu_sub.push(i);
-                }
-                if ui.click && it.sub.is_empty() {
-                    *chosen = it.id.into();
-                }
-            }
-            if self.menu_sub.get(depth) == Some(&i) && !it.sub.is_empty() {
-                sub_at = Some((i, r[1] - 6.0));
-            }
-            yy += ROW;
-        }
-        if let Some((i, sy)) = sub_at {
-            let sub = items[i].sub.clone();
-            self.menu_panel(ui, &sub, depth + 1, x + w - 4.0, sy, win_w, chosen, rects);
-        }
-    }
-
     /// The menus of the shell's menu bar: the file, the edit, the glass of every icon and the view.
     pub(super) fn bar_menus(&self) -> Vec<Menu> {
         let has_doc = self.doc.is_some();
         let has_pick = !self.picked().is_empty();
         let t = self.tune;
-        let mut glass: Vec<Item> = GLASS_PRESETS.iter().enumerate().map(|(i, (name, p))| Item::new(100 + i as u32, *name).checked(t == GlassTune { plate: t.plate, clear: t.clear, colour_clear: t.colour_clear, dress: t.dress, ..*p })).collect();
+        let mut glass: Vec<Item> = GLASS_PRESETS.iter().enumerate().map(|(i, (name, p))| Item::new(100 + i as u32, *name).checked(t == p.chosen_over(&t))).collect();
         glass.push(Item::sep());
         glass.push(Item::new(431, "Clear keeps the colours").checked(t.colour_clear));
         glass.push(Item::new(432, "Dress plain icons (default look)").checked(t.dress));
@@ -441,7 +329,7 @@ impl Composer {
             }
             100..=199 => {
                 if let Some((_, p)) = GLASS_PRESETS.get((id - 100) as usize) {
-                    self.apply_tune(GlassTune { plate: self.tune.plate, ..*p });
+                    self.apply_tune(p.chosen_over(&self.tune));
                 }
             }
             420 => self.apply_tune(GlassTune::default()),
