@@ -1,13 +1,82 @@
 //! The menus, and the window of the glass of every icon.
 
 use super::*;
+use super::rows::{part, slider_of};
+use chebrium::layout::{self, Node};
 
 /// What a row of the glass window changes: its name, how to read and write it, and the most it can be (a factor, in
 /// percent of 1, or an amount added to every layer's glass).
 pub(super) type TuneRow = (&'static str, fn(&GlassTune) -> f32, fn(&mut GlassTune, f32), f32);
 
-/// The title and the two rows of presets over the sliders of the glass window.
-const PRESETS_H: f32 = 124.0;
+/// The title bar and the presets (three in a row) over the sliders of the glass window.
+const PRESETS_H: f32 = 52.0 + (GLASS_PRESETS.len().div_ceil(3) as f32 * 32.0 - 4.0) + 12.0;
+
+/// The width of the names beside the controls of the glass window.
+const NAME: f32 = 150.0;
+
+/// What the glass window changes in a frame.
+struct Panel {
+    t: GlassTune,
+    /// the close button is under the pointer, and was pressed
+    over_close: bool,
+    close: bool,
+    reset: bool,
+}
+
+fn named<'a>(title: &str, control: Node<'a, Panel>) -> Node<'a, Panel> {
+    layout::row(vec![layout::label(title).width(NAME), control.fill()]).gap(0.0)
+}
+
+fn title_bar<'a>() -> Node<'a, Panel> {
+    let sign = layout::custom(15.0, 24.0, |ui: &mut Ui<'_>, r: [f32; 4], _: &mut Panel| ui.glyph(r[0] + 7.5, r[1] + 12.0, 15.0, "sparkles", ui.ink, 0.7));
+    let title = layout::custom(0.0, 24.0, |ui: &mut Ui<'_>, r: [f32; 4], _: &mut Panel| ui.text(r[0], r[1] + 17.0, "Glass of every icon", 13.5, true, ui.ink, 0.95, Align::Left));
+    let close = layout::custom(24.0, 24.0, |ui: &mut Ui<'_>, r: [f32; 4], p: &mut Panel| {
+        let ink = ui.ink;
+        p.over_close = ui.hit(r);
+        if p.over_close {
+            ui.fill(r, 12.0, ink, 0.12);
+            ui.want_cursor(Cursor::Pointer);
+        }
+        ui.glyph(r[0] + 12.0, r[1] + 12.0, 13.0, "x", ink, 0.8);
+        p.close = ui.click && p.over_close;
+    });
+    layout::row(vec![sign, title.fill(), close]).gap(10.0)
+}
+
+fn presets<'a>(before: GlassTune) -> Node<'a, Panel> {
+    let buttons = GLASS_PRESETS.iter().map(|(name, preset)| {
+        let preset = preset.chosen_over(&before);
+        layout::custom(90.0, 28.0, move |ui: &mut Ui<'_>, r: [f32; 4], p: &mut Panel| {
+            if ui.button(r, name, p.t == preset) {
+                p.t = preset;
+            }
+        })
+    });
+    layout::grid(90.0, buttons.collect()).gap(4.0)
+}
+
+/// The sliders and switches under the presets.
+fn sliders<'a>(t: &GlassTune) -> Node<'a, Panel> {
+    let mut groups: Vec<Node<'a, Panel>> = tune_groups()
+        .into_iter()
+        .map(|(title, rows)| {
+            let mut lines = vec![layout::section(title)];
+            lines.extend(rows.into_iter().map(|(label, get, set, max)| named(label, slider_of(get(t) * 100.0, 0.0..=max * 100.0, "%", move |p: &mut Panel, pc| set(&mut p.t, pc / 100.0)))));
+            layout::column(lines).gap(4.0)
+        })
+        .collect();
+    groups.push(part(vec![
+        named("Light from", layout::slider_unit(0.0..=360.0, "°", |p: &mut Panel| &mut p.t.light)),
+        // the clear looks in colour
+        layout::switch_row("Clear keeps colours", |p: &mut Panel| &mut p.t.colour_clear),
+        layout::switch_row("Dress plain icons", |p: &mut Panel| &mut p.t.dress),
+        // the plate shape is global and only a view: no document keeps it
+        // (five choices: its name takes less room than the sliders' do)
+        layout::row(vec![layout::label("Plate").width(110.0), layout::pick(&Shape::ALL.iter().map(|&s| (s, s.label())).collect::<Vec<_>>(), |p: &mut Panel| &mut p.t.plate).fill()]).gap(0.0),
+    ])
+    .gap(4.0));
+    layout::column(groups).gap(10.0)
+}
 
 /// The sliders of the glass window, in groups with a heading each.
 pub(super) fn tune_groups() -> [(&'static str, Vec<TuneRow>); 5] {
@@ -85,23 +154,17 @@ impl Composer {
         let r = self.glass_rect(self.win);
         ui.fill([r[0] - 1.0, r[1] - 1.0, r[2] + 2.0, r[3] + 2.0], 15.0, ink, 0.18);
         ui.fill(r, 14.0, card_color(ui), 0.985);
+        let before = self.tune;
+        let mut p = Panel { t: before, over_close: false, close: false, reset: false };
         // the title bar: it carries the window about
         let bar = [r[0], r[1], r[2], 40.0];
         chebrium::widgets::hline(ui, [r[0], r[1] + 39.0, r[2], 1.0]);
-        ui.glyph(r[0] + 22.0, r[1] + 20.0, 15.0, "sparkles", ink, 0.7);
-        ui.text(r[0] + 40.0, r[1] + 25.0, "Glass of every icon", 13.5, true, ink, 0.95, Align::Left);
-        let close = [r[0] + r[2] - 34.0, r[1] + 8.0, 24.0, 24.0];
-        let close_hov = ui.hit(close);
-        if close_hov {
-            ui.fill(close, 12.0, ink, 0.12);
-            ui.want_cursor(Cursor::Pointer);
-        }
-        ui.glyph(close[0] + 12.0, close[1] + 12.0, 13.0, "x", ink, 0.8);
-        if ui.click && close_hov {
+        title_bar().show(ui, r[0] + 14.0, r[1] + 8.0, r[2] - 24.0, &mut p);
+        if p.close {
             self.glass_panel = false;
             return;
         }
-        if ui.click && ui.hit(bar) && !close_hov {
+        if ui.click && ui.hit(bar) && !p.over_close {
             self.glass_grab = Some([ui.mouse[0] - r[0], ui.mouse[1] - r[1]]);
         }
         if let Some(g) = self.glass_grab {
@@ -111,43 +174,17 @@ impl Composer {
                 self.glass_grab = None;
             }
         }
-        // the presets
-        let before = self.tune;
-        let mut t = before;
-        let bw = (r[2] - 32.0 - 2.0 * 4.0) / 3.0;
-        for (i, (name, preset)) in GLASS_PRESETS.iter().enumerate() {
-            let preset = preset.chosen_over(&before);
-            if ui.button([r[0] + 16.0 + (i % 3) as f32 * (bw + 4.0), r[1] + 52.0 + (i / 3) as f32 * 32.0, bw, 28.0], name, t == preset) {
-                t = preset;
-            }
-        }
+        presets(before).show(ui, r[0] + 16.0, r[1] + 52.0, r[2] - 32.0, &mut p);
         // the sliders scroll between the presets and the reset button; what is scrolled out takes no clicks
         let list = [r[0], r[1] + PRESETS_H, r[2], r[3] - PRESETS_H - 56.0];
-        let page = widgets::scroll_area(ui, list, self.glass_height + 8.0, &mut self.glass_scroll).fence(ui);
-        let mut f = Form::new(r[0] + 16.0, list[1] + 14.0 - page.offset, r[2] - 32.0, 34.0);
-        let start = f.y;
-        for (title, rows) in tune_groups() {
-            f.note(ui, title, true);
-            for (label, get, set, max) in rows {
-                let mut pc = get(&t) * 100.0;
-                f.slider(ui, label, &mut pc, 0.0, max * 100.0, "%");
-                set(&mut t, pc / 100.0);
-            }
-            f.skip(6.0);
-        }
-        f.slider(ui, "Light from", &mut t.light, 0.0, 360.0, "°");
-        // the clear looks in colour
-        f.skip(4.0);
-        f.toggle(ui, "Clear keeps colours", &mut t.colour_clear);
-        f.toggle(ui, "Dress plain icons", &mut t.dress);
-        // the plate shape is global and only a view: no document keeps it
-        pick(ui, &mut f, "Plate", &mut t.plate, Shape::ALL, Shape::label);
-        self.glass_height = f.y - start + 14.0;
-        page.end(ui);
-        let reset = [r[0] + 16.0, r[1] + r[3] - 44.0, r[2] - 32.0, 30.0];
-        if ui.icon_button(reset, "rotate-ccw", "Reset the glass", false) {
-            t = GlassTune::default();
-        }
+        let mut page = sliders(&p.t);
+        self.glass_height = page.measure(r[2] - 32.0, ui) + 14.0;
+        let view = widgets::scroll_area(ui, list, self.glass_height + 8.0, &mut self.glass_scroll).fence(ui);
+        page.show(ui, r[0] + 16.0, list[1] + 4.0 - view.offset, r[2] - 32.0, &mut p);
+        view.end(ui);
+        let reset = layout::custom(0.0, 30.0, |ui: &mut Ui<'_>, r: [f32; 4], p: &mut Panel| p.reset = ui.icon_button(r, "rotate-ccw", "Reset the glass", false));
+        layout::column(vec![reset]).show(ui, r[0] + 16.0, r[1] + r[3] - 44.0, r[2] - 32.0, &mut p);
+        let t = if p.reset { GlassTune::default() } else { p.t };
         if t != before {
             self.apply_tune(t);
         }

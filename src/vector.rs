@@ -11,6 +11,7 @@
 use chebrium::app::{Keysym, Modifiers};
 use chebrium::appmenu::Item;
 use chebrium::draw::Align;
+use chebrium::layout::{self, Node as Cell};
 use chebrium::picture::Pic;
 use chebrium::ui::{inside, Cursor, Ui};
 use memrium_core::colour::{hsv_to_rgb, to_hex};
@@ -19,6 +20,8 @@ use resvg::{tiny_skia, usvg};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::sync::Arc;
+use super::inspector::swatch_in;
+use super::rows::{heading, part, slider_of};
 
 pub const SIZE: f32 = 512.0;
 
@@ -805,7 +808,8 @@ pub struct Editor {
     /// the last view rectangle (for fit and zoom buttons)
     view: [f32; 4],
     scroll_ins: f32,
-    panel_h: f32,
+    /// a swatch of the panel was pressed: what the colour picker is asked for, its colour and the height of the row
+    asked: Option<(Target, C, f32)>,
 }
 
 impl Editor {
@@ -843,7 +847,7 @@ impl Editor {
             status: String::new(),
             view: [0.0, 0.0, 800.0, 600.0],
             scroll_ins: 0.0,
-            panel_h: 0.0,
+            asked: None,
         }
     }
 
@@ -2339,331 +2343,226 @@ impl Editor {
 
     /// The side panel, laid out like the composer's own inspector: a header, then rows that scroll under it. Returns the
     /// colour the picker is wanted for, with the y of its row.
+    /// The settings of the drawing tools on the right side. Gives the colour picker request of a pressed swatch.
     pub fn panel(&mut self, ui: &mut Ui<'_>, area: [f32; 4]) -> Option<(Target, C, f32)> {
-        use super::{blob_rows, reset_link, section_icon, swatch};
         let (ink, accent) = (ui.ink, ui.accent);
         let x = area[0] + 20.0;
         let cw = area[2] - 40.0;
-        let mut want: Option<(Target, C, f32)> = None;
 
         // the header
-        let (_, glyph_tip, _) = Tool::ALL.iter().find(|t| t.0 == self.tool).map(|t| (t.0, t.2, t.3)).unwrap_or((Tool::Select, "", ""));
+        let glyph_tip = Tool::ALL.iter().find(|t| t.0 == self.tool).map_or("", |t| t.2);
         ui.text(x, area[1] + 28.0, glyph_tip, 15.0, true, ink, 0.95, Align::Left);
         let count = self.drawing.shapes.len();
         let sub = if self.sel.is_empty() { format!("{count} object{}", if count == 1 { "" } else { "s" }) } else { format!("{} selected of {count}", self.sel.len()) };
         ui.text(x + cw, area[1] + 28.0, &sub, 11.5, true, accent, 0.9, Align::Right);
         let top = area[1] + 44.0;
 
+        if let Fill::Blobs(_, k) = self.style().fill {
+            self.blob_sel = self.blob_sel.min((k.count as usize).saturating_sub(1));
+        }
         // the settings scroll under the header
         let list = [area[0] + 1.0, top, area[2] - 1.0, area[1] + area[3] - top];
+        let mut page = layout::column(self.page_parts()).gap(20.0);
+        let height = page.measure(cw, ui) + 40.0;
         // (what is scrolled out of the list takes no clicks: the fence)
-        let page = chebrium::widgets::scroll_area(ui, list, self.panel_h + 12.0, &mut self.scroll_ins).fence(ui);
-        let mut f = chebrium::form::Form::new(x, list[1] + 14.0 - page.offset, cw, 36.0);
-        let start = f.y;
+        let view = chebrium::widgets::scroll_area(ui, list, height, &mut self.scroll_ins).fence(ui);
+        page.show(ui, x, list[1] + 12.0 - view.offset, cw, self);
+        view.end(ui);
+        self.asked.take()
+    }
 
+    /// The style shown: that of the first selected shape, or the one new shapes get.
+    fn style(&self) -> Style {
+        self.selected().first().map_or(self.cur, |s| s.style)
+    }
+
+    /// Change the blobs of the fill shown and which of them is edited.
+    fn edit_blobs(&mut self, f: impl FnOnce(&mut Blobs, &mut usize)) {
+        let Fill::Blobs(base, mut k) = self.style().fill else { return };
+        let was = k;
+        f(&mut k, &mut self.blob_sel);
+        if k != was {
+            self.set_style(|s| s.fill = Fill::Blobs(base, k));
+        }
+    }
+
+    fn page_parts<'a>(&self) -> Vec<Cell<'a, Editor>> {
+        let mut page = Vec::new();
         // options of the tool
         match self.tool {
-            Tool::Star => {
-                section_icon(ui, x, f.y - 4.0, "star", "Star");
-                f.skip(18.0);
-                let mut star = usize::from(self.star);
-                ui.row(f.x, f.y, "Shape");
-                ui.segmented([f.x + 110.0, f.y - 15.0, f.cw - 110.0, 30.0], &["Polygon", "Star"], &mut star);
-                self.star = star == 1;
-                f.skip(36.0);
-                let mut c = self.corners as f32;
-                f.slider(ui, "Corners", &mut c, 3.0, 16.0, "");
-                self.corners = c.round() as usize;
-                if self.star {
-                    f.slider(ui, "Ratio", &mut self.ratio, 0.1, 0.95, "");
-                }
-                f.skip(8.0);
-            }
-            Tool::Node => {
-                section_icon(ui, x, f.y - 4.0, "spline", "Nodes");
-                f.skip(18.0);
-                let btns: [(&str, u8); 6] = [("spline", 0), ("triangle", 1), ("minus", 2), ("plus", 3), ("trash-2", 4), ("circle-dot", 5)];
-                let names = ["Smooth", "Cusp", "Straight", "Insert", "Delete", "Open / close"];
-                let w = (cw - 5.0 * 6.0) / 6.0;
-                for (i, (g, act)) in btns.iter().enumerate() {
-                    let r = [x + i as f32 * (w + 6.0), f.y - 14.0, w, 32.0];
-                    if tool_button(ui, r, g, false) {
-                        match act {
-                            0 => self.nodes_smooth(),
-                            1 => self.nodes_cusp(),
-                            2 => self.nodes_straight(),
-                            3 => self.nodes_insert(),
-                            4 => self.nodes_delete(),
-                            _ => self.nodes_toggle_closed(),
-                        }
-                    }
-                    if ui.hit(r) {
-                        self.status = names[i].to_string();
-                    }
-                }
-                f.skip(44.0);
-            }
+            Tool::Star => page.push(self.star_part()),
+            Tool::Node => page.push(node_part()),
             _ => {}
         }
-
-        let style = self.selected().first().map(|s| s.style).unwrap_or(self.cur);
-
-        // fill
-        section_icon(ui, x, f.y - 4.0, "palette", "Fill");
-        f.skip(18.0);
-        {
-            let mut k = style.fill.kind();
-            ui.row(f.x, f.y, "Paint");
-            if ui.segmented([f.x + 110.0, f.y - 15.0, f.cw - 110.0, 30.0], &["None", "Flat", "Linear", "Radial", "Blobs"], &mut k) {
-                let base = style.fill.first().unwrap_or(self.cur.fill.first().unwrap_or([0.25, 0.52, 0.98]));
-                let second = if style.fill.kind() >= 2 { style.fill.second() } else { shift_hue(base) };
-                self.set_style(|s| {
-                    s.fill = match k {
-                        0 => Fill::None,
-                        1 => Fill::Solid(base),
-                        2 => Fill::Linear(base, second, 90.0),
-                        3 => Fill::Radial(base, second),
-                        _ => Fill::Blobs(base, Blobs::starter(base, second)),
-                    }
-                });
-            }
-            f.skip(36.0);
-            match style.fill {
-                Fill::None => {}
-                Fill::Solid(c) => {
-                    let ay = f.y;
-                    if swatch(ui, &mut f, "Colour", Some(c)) {
-                        want = Some((Target::Fill, c, ay));
-                    }
-                }
-                Fill::Linear(a, b, mut deg) => {
-                    let ay = f.y;
-                    if swatch(ui, &mut f, "From", Some(a)) {
-                        want = Some((Target::Fill, a, ay));
-                    }
-                    let ay = f.y;
-                    if swatch(ui, &mut f, "To", Some(b)) {
-                        want = Some((Target::Fill2, b, ay));
-                    }
-                    let before = deg;
-                    f.slider(ui, "Angle", &mut deg, 0.0, 360.0, "°");
-                    if (deg - before).abs() > 1e-3 {
-                        self.set_style(|s| s.fill = Fill::Linear(a, b, deg));
-                    }
-                }
-                Fill::Radial(a, b) => {
-                    let ay = f.y;
-                    if swatch(ui, &mut f, "Centre", Some(a)) {
-                        want = Some((Target::Fill, a, ay));
-                    }
-                    let ay = f.y;
-                    if swatch(ui, &mut f, "Edge", Some(b)) {
-                        want = Some((Target::Fill2, b, ay));
-                    }
-                }
-                Fill::Blobs(base, mut k) => {
-                    let ay = f.y;
-                    if swatch(ui, &mut f, "Base", Some(base)) {
-                        want = Some((Target::Fill, base, ay));
-                    }
-                    let (changed, ask) = blob_rows(ui, &mut f, &mut k, &mut self.blob_sel);
-                    if let Some((i, c, y)) = ask {
-                        want = Some((Target::Blob(i), c, y));
-                    }
-                    if changed {
-                        self.set_style(|s| s.fill = Fill::Blobs(base, k));
-                    }
-                }
-            }
-        }
-        let mut o = style.opacity * 100.0;
-        f.slider(ui, "Opacity", &mut o, 0.0, 100.0, "%");
-        if ((o / 100.0) - style.opacity).abs() > 1e-4 {
-            self.set_style(|s| s.opacity = o / 100.0);
-        }
-        f.skip(10.0);
-
-        // stroke
-        section_icon(ui, x, f.y - 4.0, "pen-tool", "Stroke");
-        f.skip(18.0);
-        {
-            let mut k = usize::from(style.stroke.is_some());
-            ui.row(f.x, f.y, "Line");
-            if ui.segmented([f.x + 110.0, f.y - 15.0, f.cw - 110.0, 30.0], &["None", "Solid"], &mut k) {
-                let c = style.stroke.unwrap_or_else(|| style.fill.first().map(shade).unwrap_or([0.1; 3]));
-                self.set_style(|s| {
-                    s.stroke = if k == 1 { Some(c) } else { None };
-                    if k == 1 && s.width < 0.5 {
-                        s.width = 8.0;
-                    }
-                });
-            }
-            f.skip(36.0);
-            if let Some(c) = style.stroke {
-                let ay = f.y;
-                if swatch(ui, &mut f, "Colour", Some(c)) {
-                    want = Some((Target::Stroke, c, ay));
-                }
-                let mut w = style.width;
-                f.slider(ui, "Width", &mut w, 0.0, 80.0, "");
-                if (w - style.width).abs() > 1e-3 {
-                    self.set_style(|s| s.width = w);
-                }
-                let (mut cap, mut join) = (style.cap, style.join);
-                ui.row(f.x, f.y, "Cap");
-                if ui.segmented([f.x + 110.0, f.y - 15.0, f.cw - 110.0, 30.0], &["Butt", "Round", "Square"], &mut cap) {
-                    self.set_style(|s| s.cap = cap);
-                }
-                f.skip(36.0);
-                ui.row(f.x, f.y, "Join");
-                if ui.segmented([f.x + 110.0, f.y - 15.0, f.cw - 110.0, 30.0], &["Miter", "Round", "Bevel"], &mut join) {
-                    self.set_style(|s| s.join = join);
-                }
-                f.skip(36.0);
-            }
-        }
-        f.skip(10.0);
-
+        let style = self.style();
+        page.push(self.fill_part(style));
+        page.push(stroke_part(style));
         // geometry of the selection
         if let Some(b) = self.selection_box() {
-            section_icon(ui, x, f.y - 4.0, "move", "Geometry");
-            f.skip(18.0);
-            let mut v = [b[0], b[1], b[2] - b[0], b[3] - b[1]];
-            // (in a picture that is no icon they are its pixels, as on the rulers)
-            let old = v;
-            let (unit, at, name) = match self.page {
-                Some((r, pixel)) => {
-                    let o = self.to_screen([0.0, 0.0]);
-                    (self.zoom / pixel, [(o[0] - r[0]) / pixel, (o[1] - r[1]) / pixel], " px")
-                }
-                None => (1.0, [0.0; 2], ""),
-            };
-            for (i, title) in ["X", "Y", "Width", "Height"].into_iter().enumerate() {
-                let (from, least) = if i < 2 { (at[i], -128.0) } else { (0.0, 1.0) };
-                let shown = v[i] * unit + from;
-                let mut x = shown;
-                f.slider(ui, title, &mut x, least * unit + from, SIZE * unit + from, name);
-                // (left alone it stays to the last bit)
-                if x != shown {
-                    v[i] = (x - from) / unit;
-                }
-            }
-            if v.iter().zip(old).any(|(a, b)| (a - b).abs() > 1e-3) {
-                self.set_box(v);
-            }
-            if self.sel.len() == 1 {
-                let id = self.sel[0];
-                let mut radius = None;
-                if let Some(Shape { geom: Geom::Rect(r, rad), .. }) = self.drawing.get(id) {
-                    radius = Some((*rad, r[2].min(r[3]) / 2.0));
-                }
-                if let Some((rad, max)) = radius {
-                    let mut r = rad;
-                    f.slider(ui, "Corner radius", &mut r, 0.0, max.max(1.0), "");
-                    if (r - rad).abs() > 1e-3 {
-                        if let Some(Shape { geom: Geom::Rect(_, rr), .. }) = self.drawing.get_mut(id) {
-                            *rr = r;
-                        }
-                        self.touch();
-                    }
-                }
-            }
-            f.skip(10.0);
-
-            section_icon(ui, x, f.y - 4.0, "layers-2", "Arrange");
-            f.skip(18.0);
-            let row1: [(&str, &str, u8); 8] = [("arrow-up", "To front (Shift: top)", 0), ("arrow-down", "To back (Shift: bottom)", 1), ("flip-horizontal-2", "Flip horizontally", 2), ("flip-vertical-2", "Flip vertically", 3), ("rotate-ccw", "Turn 90° (Shift: other way)", 4), ("copy", "Duplicate", 5), ("trash-2", "Delete", 6), ("spline", "Object to path", 7)];
-            let w = (cw - 7.0 * 5.0) / 8.0;
-            for (i, (g, tip, act)) in row1.iter().enumerate() {
-                let r = [x + i as f32 * (w + 5.0), f.y - 14.0, w, 32.0];
-                if tool_button(ui, r, g, false) {
-                    match act {
-                        0 => self.restack(true, ui.mods.shift),
-                        1 => self.restack(false, ui.mods.shift),
-                        2 => self.flip(true),
-                        3 => self.flip(false),
-                        4 => self.rotate_by(if ui.mods.shift { -90.0 } else { 90.0 }),
-                        5 => self.duplicate(),
-                        6 => self.delete_selected(),
-                        _ => self.turn_into_paths(),
-                    }
-                }
-                if ui.hit(r) {
-                    self.status = tip.to_string();
-                }
-            }
-            f.skip(40.0);
-            let row2 = ["align-start-vertical", "align-center-vertical", "align-end-vertical", "align-start-horizontal", "align-center-horizontal", "align-end-horizontal"];
-            let names = ["Align left", "Centre horizontally", "Align right", "Align top", "Centre vertically", "Align bottom"];
-            let w = (cw - 5.0 * 5.0) / 6.0;
-            for (i, g) in row2.iter().enumerate() {
-                let r = [x + i as f32 * (w + 5.0), f.y - 14.0, w, 32.0];
-                if tool_button(ui, r, g, false) {
-                    self.align(i);
-                }
-                if ui.hit(r) {
-                    self.status = names[i].to_string();
-                }
-            }
-            f.skip(48.0);
+            page.push(self.geometry_part(b));
+            page.push(arrange_part());
         }
+        page.push(self.guides_part());
+        page.push(self.objects_part());
+        page
+    }
 
-        // rulers, guides and snapping
-        section_icon(ui, x, f.y - 4.0, "ruler", "Guides");
-        f.skip(18.0);
-        f.toggle(ui, "Smart guides", &mut self.smart);
-        f.toggle(ui, "Rulers", &mut self.rulers);
-        f.toggle(ui, "Snap to grid", &mut self.snap);
-        f.slider(ui, "Grid", &mut self.grid, 0.0, 64.0, "");
-        self.grid = self.grid.round();
-        if !self.guides.is_empty() {
-            let n = self.guides.len();
-            if ui.button([f.x, f.y - 15.0, f.cw, 30.0], &format!("Clear {n} guide{}", if n == 1 { "" } else { "s" }), false) {
-                self.guides.clear();
+    fn star_part<'a>(&self) -> Cell<'a, Editor> {
+        let shape = layout::pick(&[(false, "Polygon"), (true, "Star")], |e: &mut Editor| &mut e.star);
+        let corners = slider_of(self.corners as f32, 3.0..=16.0, "", |e: &mut Editor, c| e.corners = c.round() as usize);
+        let mut lines = vec![heading("star", "Star"), named("Shape", shape), named("Corners", corners)];
+        if self.star {
+            lines.push(named("Ratio", layout::slider_unit(0.1..=0.95, "", |e: &mut Editor| &mut e.ratio)));
+        }
+        part(lines)
+    }
+
+    fn fill_part<'a>(&self, style: Style) -> Cell<'a, Editor> {
+        let cur = self.cur.fill.first();
+        let paint = segments(&["None", "Flat", "Linear", "Radial", "Blobs"], style.fill.kind(), move |e, k| {
+            let base = style.fill.first().unwrap_or(cur.unwrap_or([0.25, 0.52, 0.98]));
+            let second = if style.fill.kind() >= 2 { style.fill.second() } else { shift_hue(base) };
+            e.set_style(|s| {
+                s.fill = match k {
+                    0 => Fill::None,
+                    1 => Fill::Solid(base),
+                    2 => Fill::Linear(base, second, 90.0),
+                    3 => Fill::Radial(base, second),
+                    _ => Fill::Blobs(base, Blobs::starter(base, second)),
+                }
+            });
+        });
+        let mut lines = vec![heading("palette", "Fill"), named("Paint", paint)];
+        match style.fill {
+            Fill::None => {}
+            Fill::Solid(c) => lines.push(well("Colour", c, Target::Fill)),
+            Fill::Linear(a, b, deg) => {
+                lines.push(well("From", a, Target::Fill));
+                lines.push(well("To", b, Target::Fill2));
+                lines.push(named("Angle", slider_of(deg, 0.0..=360.0, "°", move |e: &mut Editor, deg| e.set_style(|s| s.fill = Fill::Linear(a, b, deg)))));
             }
-            f.skip(36.0);
+            Fill::Radial(a, b) => {
+                lines.push(well("Centre", a, Target::Fill));
+                lines.push(well("Edge", b, Target::Fill2));
+            }
+            Fill::Blobs(base, k) => {
+                lines.push(well("Base", base, Target::Fill));
+                lines.extend(self.blob_lines(k));
+            }
+        }
+        let opacity = slider_of(style.opacity * 100.0, 0.0..=100.0, "%", |e: &mut Editor, o| e.set_style(|s| s.opacity = o / 100.0));
+        lines.push(named("Opacity", opacity));
+        part(lines)
+    }
+
+    /// The rows that edit the blobs of a fill: which blob, its colour, place and size, and adding or removing one.
+    fn blob_lines<'a>(&self, k: Blobs) -> Vec<Cell<'a, Editor>> {
+        let mut lines = Vec::new();
+        if k.count == 0 {
+            lines.push(layout::note("No blobs yet."));
+        } else {
+            let i = self.blob_sel;
+            let (b, count) = (k.spots[i], k.count);
+            let which = format!("{} of {count}", i + 1);
+            let stepper = layout::custom(180.0, 30.0, move |ui: &mut Ui<'_>, r: [f32; 4], e: &mut Editor| {
+                let y = r[1] + r[3] / 2.0;
+                if ui.button([r[0], y - 12.0, 28.0, 24.0], "‹", false) {
+                    e.blob_sel = (i as i32 - 1).rem_euclid(count as i32) as usize;
+                } else if ui.button([r[0] + r[2] - 28.0, y - 12.0, 28.0, 24.0], "›", false) {
+                    e.blob_sel = (i + 1) % count as usize;
+                }
+                ui.text(r[0] + r[2] / 2.0, y + 4.5, &which, 12.5, false, ui.ink, 0.95, Align::Center);
+            });
+            lines.push(named("Blob", stepper));
+            lines.push(well("Colour", b.colour, Target::Blob(i)));
+            lines.push(named("Left", slider_of(b.at[0] * 100.0, -20.0..=120.0, "%", move |e: &mut Editor, v| e.edit_blobs(|k, _| k.spots[i].at[0] = v / 100.0))));
+            lines.push(named("Top", slider_of(b.at[1] * 100.0, -20.0..=120.0, "%", move |e: &mut Editor, v| e.edit_blobs(|k, _| k.spots[i].at[1] = v / 100.0))));
+            lines.push(named("Size", slider_of(b.size * 100.0, 5.0..=150.0, "%", move |e: &mut Editor, v| e.edit_blobs(|k, _| k.spots[i].size = v / 100.0))));
+        }
+        let add = layout::button("Add blob", |e: &mut Editor| {
+            e.edit_blobs(|k, sel| {
+                if k.add() {
+                    *sel = k.count as usize - 1;
+                }
+            })
+        });
+        let remove = layout::danger_button("Remove", |e: &mut Editor| {
+            e.edit_blobs(|k, sel| {
+                if k.count > 1 {
+                    k.remove(*sel);
+                }
+            })
+        });
+        lines.push(named("", layout::row(vec![add.fill(), remove.fill()]).gap(8.0)));
+        lines
+    }
+
+    fn geometry_part<'a>(&self, b: [f32; 4]) -> Cell<'a, Editor> {
+        let v = [b[0], b[1], b[2] - b[0], b[3] - b[1]];
+        // (in a picture that is no icon they are its pixels, as on the rulers)
+        let (unit, at, name) = match self.page {
+            Some((r, pixel)) => {
+                let o = self.to_screen([0.0, 0.0]);
+                (self.zoom / pixel, [(o[0] - r[0]) / pixel, (o[1] - r[1]) / pixel], " px")
+            }
+            None => (1.0, [0.0; 2], ""),
+        };
+        let mut lines = vec![heading("move", "Geometry")];
+        for (i, title) in ["X", "Y", "Width", "Height"].into_iter().enumerate() {
+            let (from, least) = if i < 2 { (at[i], -128.0) } else { (0.0, 1.0) };
+            let slider = slider_of(v[i] * unit + from, least * unit + from..=SIZE * unit + from, name, move |e: &mut Editor, x| {
+                let mut new = v;
+                new[i] = (x - from) / unit;
+                if (new[i] - v[i]).abs() > 1e-3 {
+                    e.set_box(new);
+                }
+            });
+            lines.push(named(title, slider));
+        }
+        if let [id] = self.sel[..] {
+            if let Some(Shape { geom: Geom::Rect(r, rad), .. }) = self.drawing.get(id) {
+                let max = r[2].min(r[3]) / 2.0;
+                let slider = slider_of(*rad, 0.0..=max.max(1.0), "", move |e: &mut Editor, new| {
+                    if let Some(Shape { geom: Geom::Rect(_, rad), .. }) = e.drawing.get_mut(id) {
+                        *rad = new;
+                    }
+                    e.touch();
+                });
+                lines.push(named("Corner radius", slider));
+            }
+        }
+        part(lines)
+    }
+
+    /// Rulers, guides and snapping.
+    fn guides_part<'a>(&self) -> Cell<'a, Editor> {
+        let mut lines = vec![
+            heading("ruler", "Guides"),
+            layout::switch_row("Smart guides", |e: &mut Editor| &mut e.smart),
+            layout::switch_row("Rulers", |e: &mut Editor| &mut e.rulers),
+            layout::switch_row("Snap to grid", |e: &mut Editor| &mut e.snap),
+            named("Grid", slider_of(self.grid, 0.0..=64.0, "", |e: &mut Editor, g| e.grid = g.round())),
+        ];
+        let n = self.guides.len();
+        if n > 0 {
+            let text = format!("Clear {n} guide{}", if n == 1 { "" } else { "s" });
+            lines.push(layout::row(vec![layout::button(&text, |e: &mut Editor| e.guides.clear()).fill()]));
         } else if self.rulers {
-            f.note(ui, "Drag from a ruler to pull out a guide.", true);
+            lines.push(layout::note("Drag from a ruler to pull out a guide."));
         }
-        f.skip(10.0);
+        part(lines)
+    }
 
-        // the objects, front first
-        section_icon(ui, x, f.y - 4.0, "layers", "Objects");
-        f.skip(18.0);
+    /// The objects, front first.
+    fn objects_part<'a>(&self) -> Cell<'a, Editor> {
+        let mut lines = vec![heading("layers", "Objects")];
         if self.drawing.shapes.is_empty() {
-            f.note(ui, "Nothing drawn yet. Pick a tool and drag on the canvas.", true);
+            lines.push(layout::note("Nothing drawn yet. Pick a tool and drag on the canvas."));
+        } else {
+            let rows = self.drawing.shapes.iter().rev().map(|s| object_row(s.id, s.name.clone(), s.style)).collect();
+            lines.push(layout::column(rows).gap(4.0));
         }
-        let ids: Vec<(u32, String, Style)> = self.drawing.shapes.iter().rev().map(|s| (s.id, s.name.clone(), s.style)).collect();
-        for (id, name, st) in ids {
-            let r = [x, f.y - 16.0, cw, 32.0];
-            let on = self.sel.contains(&id);
-            let hov = ui.hit(r);
-            let k = ui.ease(0x7ec0_0000 + id as u64, if on { 1.0 } else if hov { 0.5 } else { 0.0 }, 22.0);
-            ui.fill(r, 10.0, if on { accent } else { ink }, if on { 0.3 * k } else { 0.08 * k });
-            let swatch_c = st.fill.first().or(st.stroke).unwrap_or([0.5; 3]);
-            ui.fill([r[0] + 8.0, r[1] + 8.0, 16.0, 16.0], 5.0, swatch_c, 1.0);
-            ui.text_raw(r[0] + 34.0, r[1] + 21.0, &name, 13.0, false, ink, 0.9, Align::Left);
-            if hov {
-                ui.want_cursor(Cursor::Pointer);
-                if ui.click {
-                    if ui.mods.shift {
-                        if let Some(at) = self.sel.iter().position(|s| *s == id) {
-                            self.sel.remove(at);
-                        } else {
-                            self.sel.push(id);
-                        }
-                    } else {
-                        self.sel = vec![id];
-                    }
-                    self.nsel.clear();
-                }
-            }
-            f.skip(36.0);
-        }
-        self.panel_h = f.y - start + 40.0;
-        page.end(ui);
-        let _ = reset_link;
-        want
+        part(lines)
     }
 
     /// The toolbox: a column of tool buttons at `(x, y)`. Returns the height used.
@@ -2684,6 +2583,132 @@ impl Editor {
         }
         panel[3]
     }
+}
+
+// ---------------------------------------------------------------------------------------------- the rows of the panel
+
+/// The width of the names beside the controls.
+const NAME: f32 = 110.0;
+
+fn named<'a>(title: &str, control: Cell<'a, Editor>) -> Cell<'a, Editor> {
+    layout::row(vec![layout::label(title).width(NAME), control.fill()]).gap(0.0)
+}
+
+/// A segmented control that shows `at` and tells `set` what was chosen instead.
+fn segments<'a>(names: &'a [&'a str], at: usize, set: impl Fn(&mut Editor, usize) + 'a) -> Cell<'a, Editor> {
+    layout::custom(180.0, 30.0, move |ui: &mut Ui<'_>, r: [f32; 4], e: &mut Editor| {
+        let mut chosen = at;
+        if ui.segmented(r, names, &mut chosen) {
+            set(e, chosen);
+        }
+    })
+}
+
+/// A colour, which asks for the picker.
+fn well<'a>(title: &str, c: C, target: Target) -> Cell<'a, Editor> {
+    let swatch = layout::custom(60.0, 30.0, move |ui: &mut Ui<'_>, r: [f32; 4], e: &mut Editor| {
+        if swatch_in(ui, r, Some(c)) {
+            e.asked = Some((target, c, r[1] + r[3] / 2.0));
+        }
+    });
+    named(title, swatch)
+}
+
+/// A button of a line of them, all of one width; its name is told in the status line. `act` hears whether Shift is held.
+fn cell<'a>(glyph: &'a str, tip: &'a str, act: impl Fn(&mut Editor, bool) + 'a) -> Cell<'a, Editor> {
+    layout::custom(32.0, 32.0, move |ui: &mut Ui<'_>, r: [f32; 4], e: &mut Editor| {
+        if tool_button(ui, r, glyph, false) {
+            act(e, ui.mods.shift);
+        }
+        if ui.hit(r) {
+            e.status = tip.to_string();
+        }
+    })
+    .fill()
+}
+
+fn node_part<'a>() -> Cell<'a, Editor> {
+    let cells = vec![
+        cell("spline", "Smooth", |e, _| e.nodes_smooth()),
+        cell("triangle", "Cusp", |e, _| e.nodes_cusp()),
+        cell("minus", "Straight", |e, _| e.nodes_straight()),
+        cell("plus", "Insert", |e, _| e.nodes_insert()),
+        cell("trash-2", "Delete", |e, _| e.nodes_delete()),
+        cell("circle-dot", "Open / close", |e, _| e.nodes_toggle_closed()),
+    ];
+    part(vec![heading("spline", "Nodes"), layout::row(cells).gap(6.0)])
+}
+
+fn stroke_part<'a>(style: Style) -> Cell<'a, Editor> {
+    let line = segments(&["None", "Solid"], usize::from(style.stroke.is_some()), move |e, k| {
+        let c = style.stroke.unwrap_or_else(|| style.fill.first().map(shade).unwrap_or([0.1; 3]));
+        e.set_style(|s| {
+            s.stroke = if k == 1 { Some(c) } else { None };
+            if k == 1 && s.width < 0.5 {
+                s.width = 8.0;
+            }
+        });
+    });
+    let mut lines = vec![heading("pen-tool", "Stroke"), named("Line", line)];
+    if let Some(c) = style.stroke {
+        lines.push(well("Colour", c, Target::Stroke));
+        lines.push(named("Width", slider_of(style.width, 0.0..=80.0, "", |e: &mut Editor, w| e.set_style(|s| s.width = w))));
+        lines.push(named("Cap", segments(&["Butt", "Round", "Square"], style.cap, |e, cap| e.set_style(|s| s.cap = cap))));
+        lines.push(named("Join", segments(&["Miter", "Round", "Bevel"], style.join, |e, join| e.set_style(|s| s.join = join))));
+    }
+    part(lines)
+}
+
+fn arrange_part<'a>() -> Cell<'a, Editor> {
+    let order = vec![
+        cell("arrow-up", "To front (Shift: top)", |e, shift| e.restack(true, shift)),
+        cell("arrow-down", "To back (Shift: bottom)", |e, shift| e.restack(false, shift)),
+        cell("flip-horizontal-2", "Flip horizontally", |e, _| e.flip(true)),
+        cell("flip-vertical-2", "Flip vertically", |e, _| e.flip(false)),
+        cell("rotate-ccw", "Turn 90° (Shift: other way)", |e, shift| e.rotate_by(if shift { -90.0 } else { 90.0 })),
+        cell("copy", "Duplicate", |e, _| e.duplicate()),
+        cell("trash-2", "Delete", |e, _| e.delete_selected()),
+        cell("spline", "Object to path", |e, _| e.turn_into_paths()),
+    ];
+    let align = [
+        ("align-start-vertical", "Align left"),
+        ("align-center-vertical", "Centre horizontally"),
+        ("align-end-vertical", "Align right"),
+        ("align-start-horizontal", "Align top"),
+        ("align-center-horizontal", "Centre vertically"),
+        ("align-end-horizontal", "Align bottom"),
+    ];
+    let align = align.into_iter().enumerate().map(|(i, (glyph, tip))| cell(glyph, tip, move |e, _| e.align(i))).collect();
+    part(vec![heading("layers-2", "Arrange"), layout::row(order).gap(5.0), layout::row(align).gap(5.0)])
+}
+
+/// One object in the list: a click picks it, with Shift it is added to the others or taken from them.
+fn object_row<'a>(id: u32, name: String, st: Style) -> Cell<'a, Editor> {
+    layout::custom(60.0, 32.0, move |ui: &mut Ui<'_>, r: [f32; 4], e: &mut Editor| {
+        let (ink, accent) = (ui.ink, ui.accent);
+        let on = e.sel.contains(&id);
+        let hov = ui.hit(r);
+        let k = ui.ease(0x7ec0_0000 + id as u64, if on { 1.0 } else if hov { 0.5 } else { 0.0 }, 22.0);
+        ui.fill(r, 10.0, if on { accent } else { ink }, if on { 0.3 * k } else { 0.08 * k });
+        let swatch = st.fill.first().or(st.stroke).unwrap_or([0.5; 3]);
+        ui.fill([r[0] + 8.0, r[1] + 8.0, 16.0, 16.0], 5.0, swatch, 1.0);
+        ui.text_raw(r[0] + 34.0, r[1] + 21.0, &name, 13.0, false, ink, 0.9, Align::Left);
+        if hov {
+            ui.want_cursor(Cursor::Pointer);
+            if ui.click {
+                if ui.mods.shift {
+                    if let Some(at) = e.sel.iter().position(|s| *s == id) {
+                        e.sel.remove(at);
+                    } else {
+                        e.sel.push(id);
+                    }
+                } else {
+                    e.sel = vec![id];
+                }
+                e.nsel.clear();
+            }
+        }
+    })
 }
 
 /// A square for the panel with an icon: true when pressed.

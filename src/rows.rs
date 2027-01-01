@@ -214,6 +214,19 @@ pub(super) fn act_button<'a>(glyph: &'a str, text: &'a str, on: bool, act: impl 
     layout::custom(40.0, 28.0, button).fill()
 }
 
+/// A slider over a value that is no field of the page's state (another unit, a part of an array): `set` is called only
+/// when it was changed, so a value left alone keeps its last bits.
+pub(super) fn slider_of<'a, S: 'a>(value: f32, range: std::ops::RangeInclusive<f32>, unit: &'a str, set: impl Fn(&mut S, f32) + 'a) -> Node<'a, S> {
+    let (lo, hi) = range.into_inner();
+    layout::custom(180.0, 30.0, move |ui: &mut Ui<'_>, r: [f32; 4], s: &mut S| {
+        let mut x = value;
+        ui.slider([r[0], r[1] + r[3] / 2.0 - 9.0, (r[2] - 70.0).max(40.0), 18.0], &mut x, lo, hi, unit);
+        if x != value {
+            set(s, x);
+        }
+    })
+}
+
 // ------------------------------------------------------------------------------------------------------------ the pages
 
 /// Evenly see-through instead of fading down the layer. Switched on it starts wholly clear; the slider above sets how much.
@@ -473,13 +486,13 @@ pub(super) fn twin_of(look: Appearance) -> Appearance {
     }
 }
 
-pub(super) fn part<'a>(lines: Vec<Row<'a>>) -> Row<'a> {
+pub(super) fn part<'a, S>(lines: Vec<Node<'a, S>>) -> Node<'a, S> {
     layout::column(lines).gap(8.0)
 }
 
 /// A section's title with a glyph before it.
-pub(super) fn heading<'a>(glyph: &'a str, text: impl Into<String>) -> Row<'a> {
-    let sign = layout::custom(14.0, 14.0, move |ui: &mut Ui<'_>, r: [f32; 4], _: &mut Edit| ui.glyph(r[0] + 7.0, r[1] + 7.0, 14.0, glyph, ui.ink, 0.55));
+pub(super) fn heading<'a, S: 'a>(glyph: &'a str, text: impl Into<String>) -> Node<'a, S> {
+    let sign = layout::custom(14.0, 14.0, move |ui: &mut Ui<'_>, r: [f32; 4], _: &mut S| ui.glyph(r[0] + 7.0, r[1] + 7.0, 14.0, glyph, ui.ink, 0.55));
     layout::row(vec![sign, layout::section(text)]).gap(6.0)
 }
 

@@ -13,6 +13,7 @@ mod crop;
 mod documents;
 mod drawing;
 mod editing;
+mod export;
 mod files;
 mod inspector;
 mod menus;
@@ -38,7 +39,6 @@ use chebrium::chrome;
 use chebrium::design;
 use chebrium::draw::Align;
 use chebrium::filedialog::{Asked, FileDialog};
-use chebrium::form::Form;
 use chebrium::input::{Key, KeyMods};
 use chebrium::picture::Pic;
 use chebrium::popmenu::{self, PopMenu};
@@ -1057,40 +1057,7 @@ impl App for Composer {
     }
 
     fn draw_dialog(&mut self, _id: u32, ui: &mut Ui<'_>, size: [f32; 2], host: &mut Host) {
-        let [w, h] = size;
-        ui.fill([0.0, 0.0, w, h], 0.0, page_color(ui), 1.0);
-        let ink = ui.ink;
-        ui.text(24.0, 40.0, "Export", 18.0, true, ink, 0.95, Align::Left);
-        let e = &mut self.export;
-        let mut at = e.format as usize;
-        if ui.segmented([24.0, 60.0, w - 48.0, 30.0], &Format::ALL.map(Format::label), &mut at) {
-            e.format = Format::ALL[at];
-        }
-        ui.text(24.0, 112.0, e.format.about(), 12.5, false, ink, 0.6, Align::Left);
-        ui.text(24.0, 150.0, "Size", 13.0, false, ink, 0.85, Align::Left);
-        if e.format.has_sizes() {
-            ui.text(w - 24.0, 150.0, "all, in one file", 13.0, false, ink, 0.5, Align::Right);
-        } else {
-            let mut at = files::SIZES.iter().position(|s| *s == e.size).unwrap_or(4);
-            // (a picture's own size too, when it is none of those)
-            let own = self.doc.as_ref().map(files::own_size).filter(|s| !files::SIZES.contains(s));
-            let names: Vec<String> = files::SIZES.iter().chain(&own).map(u32::to_string).collect();
-            if own == Some(e.size) {
-                at = names.len() - 1;
-            }
-            if ui.segmented([84.0, 131.0, w - 108.0, 28.0], &names.iter().map(String::as_str).collect::<Vec<_>>(), &mut at) {
-                e.size = files::SIZES.iter().chain(&own).copied().nth(at).unwrap_or(1024);
-            }
-        }
-        ui.text(24.0, 192.0, "Every look, a file each", 13.0, false, ink, 0.85, Align::Left);
-        ui.toggle(w - 24.0 - 46.0, 175.0, &mut e.all_looks);
-        let bw = (w - 58.0) / 2.0;
-        if ui.button([24.0, h - 52.0, bw, 32.0], "Cancel", false) {
-            host.quit = true;
-        }
-        if ui.button([34.0 + bw, h - 52.0, bw, 32.0], "Export…", true) {
-            self.ask_export();
-        }
+        self.draw_export(ui, size, host);
     }
 
     fn tick(&mut self, host: &mut Host) {

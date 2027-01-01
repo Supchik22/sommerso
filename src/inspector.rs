@@ -4,12 +4,6 @@ use super::*;
 use super::rows::*;
 use chebrium::layout::{self, Node};
 
-/// A section title with a glyph before it.
-pub(super) fn section_icon(ui: &mut Ui<'_>, x: f32, y: f32, glyph: &str, label: &str) {
-    ui.glyph(x + 7.0, y - 1.0, 14.0, glyph, ui.ink, 0.55);
-    ui.section(x + 20.0, y, label);
-}
-
 /// A small "Reset" link with an arrow, right-aligned at `x_right`; true when it was pressed.
 pub(super) fn reset_link(ui: &mut Ui<'_>, x_right: f32, y: f32, label: &str) -> bool {
     let w = ui.measure(label, 11.5, true) + 20.0;
@@ -24,15 +18,8 @@ pub(super) fn reset_link(ui: &mut Ui<'_>, x_right: f32, y: f32, label: &str) -> 
     hov && ui.click
 }
 
-/// A row with a label and a swatch of `colour` (with its hex code) that opens the colour picker; true when pressed.
-/// `None` is shown as "Original colours".
-pub(super) fn swatch(ui: &mut Ui<'_>, f: &mut Form, label: &str, colour: Option<[f32; 3]>) -> bool {
-    ui.row(f.x, f.y, label);
-    let pressed = swatch_in(ui, [f.x + 110.0, f.y - 15.0, f.cw - 110.0, 30.0], colour);
-    f.skip(36.0);
-    pressed
-}
-
+/// A swatch of `colour` (with its hex code) that opens the colour picker; true when pressed. `None` is shown as
+/// "Original colours".
 pub(super) fn swatch_in(ui: &mut Ui<'_>, r: [f32; 4], colour: Option<[f32; 3]>) -> bool {
     let hov = ui.hit(r);
     let ink = ui.ink;
@@ -55,62 +42,6 @@ pub(super) fn swatch_in(ui: &mut Ui<'_>, r: [f32; 4], colour: Option<[f32; 3]>) 
         ui.want_cursor(Cursor::Pointer);
     }
     hov && ui.click
-}
-
-/// The rows that edit the blobs of a gradient: which blob, its colour, place and size, and adding or removing one. Gives
-/// whether anything changed and, when a swatch was pressed, the colour picker request (blob, colour, y of the row).
-pub(super) fn blob_rows(ui: &mut Ui<'_>, f: &mut Form, blobs: &mut Blobs, sel: &mut usize) -> (bool, Option<(usize, [f32; 3], f32)>) {
-    let mut changed = false;
-    let mut ask = None;
-    *sel = (*sel).min((blobs.count as usize).saturating_sub(1));
-    if blobs.count == 0 {
-        f.note(ui, "No blobs yet.", true);
-    } else {
-        let step = f.stepper(ui, "Blob", &format!("{} of {}", *sel + 1, blobs.count));
-        if step != 0 {
-            *sel = (*sel as i32 + step).rem_euclid(blobs.count as i32) as usize;
-        }
-        let i = *sel;
-        let mut b = blobs.spots[i];
-        let y = f.y;
-        if swatch(ui, f, "Colour", Some(b.colour)) {
-            ask = Some((i, b.colour, y));
-        }
-        let (mut x, mut yy, mut size) = (b.at[0] * 100.0, b.at[1] * 100.0, b.size * 100.0);
-        f.slider(ui, "Left", &mut x, -20.0, 120.0, "%");
-        f.slider(ui, "Top", &mut yy, -20.0, 120.0, "%");
-        f.slider(ui, "Size", &mut size, 5.0, 150.0, "%");
-        b.at = [x / 100.0, yy / 100.0];
-        b.size = size / 100.0;
-        if b != blobs.spots[i] {
-            blobs.spots[i] = b;
-            changed = true;
-        }
-    }
-    let w = (f.cw - 110.0 - 8.0) / 2.0;
-    if ui.button([f.x + 110.0, f.y - 15.0, w, 30.0], "Add blob", false) && blobs.add() {
-        *sel = blobs.count as usize - 1;
-        changed = true;
-    }
-    if ui.danger_button([f.x + 118.0 + w, f.y - 15.0, w, 30.0], "Remove") && blobs.count > 1 {
-        blobs.remove(*sel);
-        changed = true;
-    }
-    f.skip(36.0);
-    (changed, ask)
-}
-
-/// A row of one choice out of `all`, drawn as a segmented control with the label on its left.
-pub(super) fn pick<T: Copy + PartialEq>(ui: &mut Ui<'_>, f: &mut Form, label: &str, value: &mut T, all: &[T], name: fn(T) -> &'static str) -> bool {
-    ui.row(f.x, f.y, label);
-    let names: Vec<&str> = all.iter().map(|v| name(*v)).collect();
-    let mut at = all.iter().position(|v| v == value).unwrap_or(0);
-    let changed = ui.segmented([f.x + 110.0, f.y - 15.0, f.cw - 110.0, 30.0], &names, &mut at);
-    if changed {
-        *value = all[at];
-    }
-    f.skip(36.0);
-    changed
 }
 
 /// The colour of a drawing: the mean of what it covers.
